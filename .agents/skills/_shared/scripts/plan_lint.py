@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # input: vj-plan 产出的计划文件路径（docs/work/plans/{date}-{slug}.md）[--for-execution]；
-#        frontmatter `after:` 里的前置计划按同目录的 {name}.md 找
+#        frontmatter `after:` 里的前置计划按同目录的 {name}.md 找；`impl:` 指向同一块的实现说明
 # output: 机检报告（stdout）+ exit code（0=无 ERROR，1=有 ERROR，2=用法/路径错误）
 # pos: vj-plan 交付前必跑；vj-work 写完"验收对应的测试"后带 --for-execution 跑。workflow_doctor.py 复用
 #      parse_plan 检查那张表里的命令能不能跑。一旦我被更新，务必更新我的开头注释
@@ -11,18 +11,19 @@
 
 机检规则（对应 vj-plan/assets/plan.template.md 头注释）：
   L1  frontmatter：type=plan；status ∈ awaiting-approval|ready|in-progress|done|blocked；policy ∈ fast|strict。
-      type=plan-overview（整份 PRD 的拆分总览）只查 L9 / L10
+      type=plan-overview（整份 PRD 的拆分总览）和 type=plan-impl（实现说明）只查 L9 / L10
   L2  三个固定节都在
-  L3  决定：编号 D<n> 唯一；状态 ∈ 待你定|待证据|上线前定|已定；"挡哪一步" ∈ 不挡 / 开工 / 第 N 步，
-      引用的步骤要在执行顺序里存在；已定 / 上线前定只能写不挡
+  L3  决定：编号 D<n> 唯一；状态 ∈ 待你定|待证据|上线前定|已定；"由谁定" ∈ 你|AI|—，已定只能是 你 / AI、其余写 —；
+      "挡哪一步" ∈ 不挡 / 开工 / 第 N 步，引用的步骤要在执行顺序里存在；已定 / 上线前定只能写不挡
   L4  验收清单：至少一项；编号 A<n> 唯一；"怎么查" ∈ 自动测试|浏览器|人工；"要保证什么"非空
   L5  执行顺序：至少一步（编号列表 1. 2. …）
   L9  表格表头后紧跟 GFM 分隔行
-  L10 正文（代码块和注释之外）不残留模板占位 {…} / YYYY-MM-DD
+  L10 正文（代码块、行内代码和注释之外）不残留模板占位 {…} / YYYY-MM-DD
   L11 状态：有"待你定 / 待证据"的决定挡开工（或挡第 1 步，等于挡开工）时，状态不能是 ready / in-progress；
       --for-execution 时状态必须是 ready 或 in-progress
   L12 前置计划：after 列出的计划文件要存在；--for-execution 时它们必须已是 done
   L14 frontmatter `cases:`（prd-to-bdd 生成用例的目录）写了就必须存在；用例和验收的逐条对应由 plan_case_trace.py 查
+  L15 frontmatter `impl:`（实现说明）写了就必须存在
   L13 --for-execution：vj-work 开工时写的"验收对应的测试"一节存在，每个"自动测试""浏览器"验收项都对应了测试，
       表里引用的验收编号都存在
 
@@ -41,6 +42,9 @@ from pathlib import Path
 STATUSES = {"awaiting-approval", "ready", "in-progress", "done", "blocked"}
 DECISION_STATUSES = {"待你定", "待证据", "上线前定", "已定"}
 OPEN_DECISION = {"待你定", "待证据"}
+DECIDERS = {"你", "AI"}
+NO_DECIDER = {"—", "-", ""}
+DECISION_COLUMNS = "编号 | 状态 | 问题 | 不定会怎样 | 选项和代价 | 由谁定 | 挡哪一步"
 CHECK_KINDS = {"自动测试", "浏览器", "人工"}
 FIXED_SECTIONS = {"decisions": "要你拍板的决定", "checks": "验收清单", "order": "执行顺序"}
 TEST_MAP_SECTION = "验收对应的测试"
@@ -214,13 +218,16 @@ def lint_text_hygiene(body: str, rep: Report) -> None:
     # L9 / L10
     for bad in malformed_table_heads(body):
         rep.error("L9", f"表格缺 GFM 分隔行: {bad}")
-    prose = re.sub(r"```.*?```", "", body, flags=re.S)
+    # 代码块和行内代码里的花括号是真实内容（如接口路径 `/files/{id}`），不算占位
+    prose = re.sub(r"`[^`\n]*`", "", re.sub(r"```.*?```", "", body, flags=re.S))
     for ph in sorted(set(re.findall(r"\{[^{}\n]{1,40}\}|YYYY-MM-DD", prose)))[:5]:
         rep.error("L10", f"残留模板占位: {ph}")
 
 
-def lint(plan: Plan, repo: Path, for_execution: bool, rep: Report, plans_dir: Path | None = None) -> None:
-    if plan.meta.get("type") == "plan-overview":
+def lint(
+    plan: Plan, repo: Path, for_execution: bool, rep: Report, plans_dir: Path | None = None
+) -> None:
+    if plan.meta.get("type") in {"plan-overview", "plan-impl"}:
         lint_text_hygiene(plan.body, rep)
         return
     # L1
@@ -234,7 +241,7 @@ def lint(plan: Plan, repo: Path, for_execution: bool, rep: Report, plans_dir: Pa
     # L2
     for key, word in FIXED_SECTIONS.items():
         if key not in plan.sections:
-            rep.error("L2", f"缺固定节（二级标题应含\"{word}\"）")
+            rep.error("L2", f'缺固定节（二级标题应含"{word}"）')
     # L5
     if "order" in plan.sections and not plan.steps:
         rep.error("L5", "执行顺序没有任何一步（写成编号列表 1. 2. …）")
@@ -249,16 +256,21 @@ def lint(plan: Plan, repo: Path, for_execution: bool, rep: Report, plans_dir: Pa
         if state not in DECISION_STATUSES:
             rep.error("L3", f"{did} 状态非法: {state!r}（只用 待你定 / 待证据 / 上线前定 / 已定）")
         decisions[did] = state
-        if len(cells) < 6:
-            rep.error("L3", f"{did} 列数不对，应为 编号 | 状态 | 问题 | 不定会怎样 | 推荐 | 挡哪一步")
+        if len(cells) < 7:
+            rep.error("L3", f"{did} 列数不对，应为 {DECISION_COLUMNS}")
             continue
-        parsed = blocked_steps(cells[5])
+        decider = cells[5].strip()
+        if state == "已定" and decider not in DECIDERS:
+            rep.error("L3", f"{did} 已定，由谁定应写 你 或 AI，当前是 {decider!r}")
+        elif state != "已定" and decider not in NO_DECIDER:
+            rep.error("L3", f"{did} 还没定（{state}），由谁定写 —，当前是 {decider!r}")
+        parsed = blocked_steps(cells[6])
         if parsed is None:
-            rep.error("L3", f"{did} 挡哪一步非法: {cells[5]!r}（只用 不挡 / 开工 / 第 N 步）")
+            rep.error("L3", f"{did} 挡哪一步非法: {cells[6]!r}（只用 不挡 / 开工 / 第 N 步）")
             continue
         kind, nums = parsed
         if state in {"已定", "上线前定"} and kind != "不挡":
-            rep.error("L3", f"{did} 是{state}，不挡开发，挡哪一步应写\"不挡\"")
+            rep.error("L3", f'{did} 是{state}，不挡开发，挡哪一步应写"不挡"')
         for n in nums:
             if n not in plan.steps:
                 rep.error("L3", f"{did} 挡第 {n} 步，但执行顺序里没有这一步")
@@ -304,10 +316,14 @@ def lint(plan: Plan, repo: Path, for_execution: bool, rep: Report, plans_dir: Pa
     cases = plan.meta.get("cases", "").strip()
     if cases and not (repo / cases).is_dir():
         rep.error("L14", f"cases 目录不存在: {cases}")
+    # L15
+    impl = plan.meta.get("impl", "").strip()
+    if impl and not (repo / impl).is_file():
+        rep.error("L15", f"实现说明不存在: {impl}")
     # L13
     if for_execution:
         if plan.test_map is None:
-            rep.error("L13", f"缺\"{TEST_MAP_SECTION}\"一节（vj-work 开工时先把验收项对应到测试）")
+            rep.error("L13", f'缺"{TEST_MAP_SECTION}"一节（vj-work 开工时先把验收项对应到测试）')
             return
         mapped = {cells[0] for cells in plan.test_map if len(cells) > 1 and cells[1].strip(" -—")}
         for cells in plan.test_map:

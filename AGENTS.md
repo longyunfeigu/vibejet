@@ -151,9 +151,10 @@ systems — HTTP calls, SDK, caching, distributed locks, DTO mapping, transactio
 
 ## Plan 规范
 
-- 一块工作一份计划：`vj-plan` 生成 `docs/work/plans/{date}-{slug}.md`，写给人审：做什么、关键设计、
-  要拍板的决定、验收清单、执行顺序（只有后三节格式固定，其余按这块工作的性质写）；不写改哪些文件——
-  `vj-work` 开工时读真实代码、把验收变成测试、拆子任务，进度和验收说明写回同一文件。
+- 一块工作一份计划：`vj-plan` 生成 `docs/work/plans/{date}-{slug}.md`，写给人审：The Problem、Goals、Non-Goals、CUJs、
+  方案、关键设计、要拍板的决定、验收清单、执行顺序（只有后三节格式固定）；另附实现说明 `{date}-{slug}.impl.md`
+  （EGM 格式的 Detailed Implementation Plan：逐个文件写改什么、为什么）。有多个站得住答案的决定只摆选项不给推荐，由人拍板（决定表写明由谁定）；
+  `vj-work` 每个切片照实现说明那一组做、把验收变成测试，收尾把实际不一样的地方写回实现说明，进度和验收说明写回计划。
   整份 PRD 输入时先出拆分总览（`{date}-epic-0-overview.md`），再按 Epic 拆成多份、一次全部写完，`after:` 只表示先后；
   每份计划写完调 `prd-to-bdd` 生成给人把关的用例表（`cases:` 指向它），`vj-work` 收尾时激活这些用例并用 AutoTest 真跑
 - 执行策略用计划 frontmatter 的 `policy: fast | strict` 表达

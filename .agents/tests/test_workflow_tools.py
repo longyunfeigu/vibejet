@@ -37,9 +37,9 @@ date: 2026-11-13
 
 ## 要你拍板的决定
 
-| 编号 | 状态 | 问题 | 不定会怎样 | 推荐 | 挡哪一步 |
-|------|------|------|------------|------|----------|
-| D1 | 待证据 | AI 能不能听懂口语 | 白做 | 先测 | 第 2 步 |
+| 编号 | 状态 | 问题 | 不定会怎样 | 选项和代价 | 由谁定 | 挡哪一步 |
+|------|------|------|------------|------------|--------|----------|
+| D1 | 待证据 | AI 能不能听懂口语 | 白做 | 先测；不测则可能返工 | — | 第 2 步 |
 
 ## 验收清单
 
@@ -206,9 +206,22 @@ class PlanLintTest(unittest.TestCase):
         self.assertTrue(any("[L11]" in e for e in self.lint(text)))
 
     def test_settled_decision_cannot_block(self) -> None:
-        text = PLAN_FIXTURE.replace("| D1 | 待证据 |", "| D1 | 已定 |")
+        text = PLAN_FIXTURE.replace("| D1 | 待证据 |", "| D1 | 已定 |").replace("| — |", "| 你 |")
         self.assertTrue(any("[L3]" in e and "不挡" in e for e in self.lint(text)))
         self.assertEqual(self.lint(text.replace("| 第 2 步 |", "| 不挡 |")), [])
+
+    def test_settled_decision_names_who_decided(self) -> None:
+        settled = PLAN_FIXTURE.replace("| D1 | 待证据 |", "| D1 | 已定 |").replace(
+            "| 第 2 步 |", "| 不挡 |"
+        )
+        self.assertTrue(any("[L3]" in e and "由谁定" in e for e in self.lint(settled)))
+        self.assertEqual(self.lint(settled.replace("| — |", "| AI |")), [])
+        open_with_decider = PLAN_FIXTURE.replace("| — |", "| 你 |")
+        self.assertTrue(any("[L3]" in e and "由谁定" in e for e in self.lint(open_with_decider)))
+
+    def test_old_six_column_decision_table_is_rejected(self) -> None:
+        text = PLAN_FIXTURE.replace("| — | 第 2 步 |", "| 第 2 步 |")
+        self.assertTrue(any("[L3]" in e and "列数" in e for e in self.lint(text)))
 
     def test_execution_requires_test_map_covering_auto_checks(self) -> None:
         self.assertTrue(any("[L13]" in e for e in self.lint(PLAN_FIXTURE, for_execution=True)))
@@ -232,6 +245,29 @@ class PlanLintTest(unittest.TestCase):
 
     def test_overview_only_checks_hygiene(self) -> None:
         self.assertEqual(self.lint("---\ntype: plan-overview\n---\n\n# 总览\n"), [])
+
+    def test_impl_doc_only_checks_hygiene(self) -> None:
+        self.assertEqual(self.lint("---\ntype: plan-impl\n---\n\n# 实现说明\n"), [])
+        self.assertTrue(
+            any("[L10]" in e for e in self.lint("---\ntype: plan-impl\n---\n\n# {名字}\n"))
+        )
+
+    def test_braces_in_inline_code_are_not_placeholders(self) -> None:
+        text = PLAN_FIXTURE.replace("卡片确认后才写入记录。", "调 `DELETE /files/{id}` 删除。")
+        self.assertEqual(self.lint(text), [])
+        self.assertTrue(
+            any("[L10]" in e for e in self.lint(text.replace("`DELETE /files/{id}`", "{占位}")))
+        )
+
+    def test_impl_doc_must_exist(self) -> None:
+        text = PLAN_FIXTURE.replace(
+            "date: 2026-11-13", "date: 2026-11-13\nimpl: docs/work/plans/no-such.impl.md"
+        )
+        self.assertTrue(any("[L15]" in e for e in self.lint(text)))
+        existing = PLAN_FIXTURE.replace(
+            "date: 2026-11-13", "date: 2026-11-13\nimpl: docs/work/plans/README.md"
+        )
+        self.assertEqual(self.lint(existing), [])
 
     def lint_with_upstream(
         self, text: str, upstream_status: str, for_execution: bool = False
