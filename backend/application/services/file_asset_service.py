@@ -63,6 +63,32 @@ def _user_id_for_key(user_id: int | None) -> str | None:
     return str(user_id) if user_id is not None else None
 
 
+def _reject_unsafe_upload_text(
+    *, kind: str, filename: str | None, content_type: str | None
+) -> None:
+    """上传请求里会落库的三段文本；kind 和文件扩展名还会拼进存储 key（``年/月/日/kind/用户/uuid.ext``）。
+
+    kind 里的 ``..`` 段能把对象写到别的目录（本地存储上可以是存储根目录之外）；
+    空字符 PostgreSQL 的文本列不收。
+    """
+    reason = None
+    if ".." in kind.replace("\\", "/").split("/"):
+        reason = ("kind", "kind must not contain '..' path segments")
+    elif "\x00" in kind:
+        reason = ("kind", "kind must not contain the NUL character")
+    elif filename and "\x00" in filename:
+        reason = ("filename", "filename must not contain the NUL character")
+    elif content_type and "\x00" in content_type:
+        reason = ("content_type", "content type must not contain the NUL character")
+    if reason is not None:
+        raise DomainValidationException(
+            "Validation failed",
+            field=reason[0],
+            message_key="validation.failed",
+            format_params={"reason": reason[1]},
+        )
+
+
 def _declared_size(size: Any) -> int | None:
     """客户端声明的大小；0/缺失/非整数视为未声明（与 presign 校验口径一致）。"""
     if isinstance(size, int) and not isinstance(size, bool) and size > 0:
@@ -230,7 +256,11 @@ class FileAssetApplicationService:
             fallback_content_type=asset.content_type,
         )
         if violation is not None:
-            await self._reject_direct_upload(asset, owner_id=owner_id)
+            # 删对象 + 软删资产只处置还没确认过的上传。已经 active 的资产照样拒绝，但不动它：
+            # 它可能是中转上传来的（不受 presign 策略约束，比如超过 presign_max_size 的大文件），
+            # 也可能已被别处引用，重复确认不该把它删掉。
+            if asset.status != "active":
+                await self._reject_direct_upload(asset, owner_id=owner_id)
             raise violation
 
         public_url = self._storage.public_url(asset.key)
@@ -400,6 +430,7 @@ class FileAssetApplicationService:
         fname = filename or "upload.bin"
         if len(fname) > 255:
             raise InvalidFileNameException(fname, max_len=255)
+        _reject_unsafe_upload_text(kind=kind, filename=fname, content_type=mime_type)
 
         _, ext = splitext(fname)
         content_type = mime_type or guess_content_type(fname)
@@ -509,6 +540,7 @@ class FileAssetApplicationService:
         # 与 presign 同一套长度约束（对齐 file_assets 列宽），否则超长值在落库时才炸成 500
         if filename and len(filename) > 255:
             raise InvalidFileNameException(filename, max_len=255)
+        _reject_unsafe_upload_text(kind=kind, filename=filename, content_type=content_type)
 
         _, ext = splitext(filename or "")
         ctype = content_type or guess_content_type(filename or "")

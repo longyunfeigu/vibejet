@@ -2,10 +2,20 @@
 数据传输对象（DTO）- 应用层与表现层之间的数据传输
 """
 
+import math
 from datetime import datetime, timezone
-from typing import Any, Literal, Optional
+from typing import Any, ClassVar, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_serializer
+
+# 主键和 INTEGER 列在 PostgreSQL 上是 32 位：范围外的整数要到驱动那里才报错（500），在入口就拒掉
+DB_INT_MAX = 2**31 - 1
+DB_INT_MIN = -(2**31)
+
+# 落库的 JSON 字段（metadata）最多嵌套多少层对象 / 数组。再深的值存得进去，但响应序列化不出来
+# （pydantic 的序列化器实测到 254 层报错），之后每个带这一行的响应都是 500。64 是留足余量的
+# 取值（.NET 的 JSON 库默认上限也是 64），不是精确边界；有测试钉住"这么深的值读得回来"
+MAX_JSON_DEPTH = 64
 
 
 class DTOBase(BaseModel):
@@ -29,6 +39,57 @@ class DTOBase(BaseModel):
             return value
 
         return convert(data)
+
+
+def _unstorable(value: Any) -> str | None:
+    """``value``（JSON 解码后的任意结构）存不进库、或存进去就读不出来的原因；没有问题返回 None。"""
+    pending: list[tuple[Any, int]] = [(value, 0)]
+    while pending:
+        item, depth = pending.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                return "text must be valid Unicode (unpaired surrogate found)"
+        elif isinstance(item, float):
+            # 只查对象 / 数组里面的数；字段本身是 float 的由该字段自己的范围约束管
+            if depth and not math.isfinite(item):
+                return "numbers must be finite (NaN and Infinity are not valid JSON)"
+        elif isinstance(item, (dict, list, tuple)):
+            if depth >= MAX_JSON_DEPTH:
+                return f"must not be nested deeper than {MAX_JSON_DEPTH} levels"
+            children = [*item.keys(), *item.values()] if isinstance(item, dict) else item
+            pending.extend((child, depth + 1) for child in children)
+    return None
+
+
+class RequestDTO(DTOBase):
+    """会落库的请求体 DTO 的基类：存不进库的文本在入口就是 422，不留到落库或返回时变成 500。
+
+    - 半个 emoji（落单的 UTF-16 代理项，JSON 里写作 ``"\\ud83d"``）：Python 的 json 解析照收，
+      但它编不成 UTF-8。写进 text 列时驱动报错；写进 JSON 列能存下，之后每个带这一行的响应都
+      序列化失败（agent-configs 是共享的，一个请求就能让所有人的列表 500）；当 JSON 的键时
+      会被悄悄换成乱码返回。字段里任意深度的键和值都查。
+    - 空字符（NUL）：PostgreSQL 的 text / varchar 不收。只查字符串字段本身；JSON 字段里的
+      NUL 两种库都存得下，不动。
+    - JSON 字段里的 NaN / Infinity（Python 的 json 解析照收，不是合法 JSON）：PostgreSQL 的
+      json 列不收。
+    - JSON 字段嵌套超过 ``MAX_JSON_DEPTH`` 层：存得进去，读不出来（见该常量的说明）。
+    """
+
+    # 不落成文本列的字段：密码只做哈希，不查空字符，带空字符的旧密码照样能登录
+    unstored_fields: ClassVar[frozenset[str]] = frozenset({"password"})
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _reject_unstorable_text(cls, value: Any, info: ValidationInfo) -> Any:
+        reason = _unstorable(value)
+        if reason is not None:
+            raise ValueError(reason)
+        nul_checked = isinstance(value, str) and info.field_name not in cls.unstored_fields
+        if nul_checked and "\x00" in value:
+            raise ValueError("text must not contain the NUL character")
+        return value
 
 
 class DeletedResourceDTO(DTOBase):
@@ -76,7 +137,7 @@ class FileAssetSummaryDTO(DTOBase):
     url: Optional[str]
 
 
-class PresignUploadRequestDTO(DTOBase):
+class PresignUploadRequestDTO(RequestDTO):
     """Input payload for requesting a presigned upload."""
 
     filename: str
@@ -87,10 +148,10 @@ class PresignUploadRequestDTO(DTOBase):
     expires_in: int = Field(default=600, ge=60, le=3600)
 
 
-class CompleteUploadRequestDTO(DTOBase):
+class CompleteUploadRequestDTO(RequestDTO):
     """Payload for confirming a presigned upload."""
 
-    id: Optional[int] = None
+    id: Optional[int] = Field(default=None, ge=DB_INT_MIN, le=DB_INT_MAX)
     key: Optional[str] = None
 
     @field_validator("id", "key")
@@ -149,7 +210,7 @@ class StorageUploadResponseDTO(DTOBase):
 # ── Auth / User DTOs ────────────────────────────────────────────────
 
 
-class RegisterRequestDTO(DTOBase):
+class RegisterRequestDTO(RequestDTO):
     """Input for user registration."""
 
     username: str = Field(min_length=3, max_length=50, pattern=r"^[a-zA-Z0-9_.-]+$")
@@ -158,7 +219,7 @@ class RegisterRequestDTO(DTOBase):
     full_name: Optional[str] = Field(default=None, max_length=100)
 
 
-class LoginRequestDTO(DTOBase):
+class LoginRequestDTO(RequestDTO):
     """Input for login. `username` accepts username or email."""
 
     username: str = Field(min_length=1, max_length=255)
@@ -210,7 +271,7 @@ class UserDTO(DTOBase):
 # ── Agent / Conversation DTOs ────────────────────────────────────────
 
 
-class CreateConversationDTO(DTOBase):
+class CreateConversationDTO(RequestDTO):
     """Input for creating a new conversation."""
 
     title: str = Field(max_length=255)
@@ -219,7 +280,7 @@ class CreateConversationDTO(DTOBase):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
-class UpdateConversationDTO(DTOBase):
+class UpdateConversationDTO(RequestDTO):
     """Input for updating a conversation."""
 
     title: Optional[str] = Field(default=None, max_length=255)
@@ -276,7 +337,7 @@ class RunDTO(DTOBase):
     model_config = ConfigDict(from_attributes=True)
 
 
-class ChatRequestDTO(DTOBase):
+class ChatRequestDTO(RequestDTO):
     """Input for sending a chat message."""
 
     # 上限防误传超大文本直通 LLM（token 成本）与 DB；32k 字符 ≈ 8k-10k token
@@ -287,25 +348,25 @@ class ChatRequestDTO(DTOBase):
     stream: bool = True
 
 
-class CreateAgentConfigDTO(DTOBase):
+class CreateAgentConfigDTO(RequestDTO):
     """Input for creating an agent configuration."""
 
     name: str = Field(max_length=100)
     system_prompt: Optional[str] = None
     model: Optional[str] = Field(default=None, max_length=100)
     temperature: Optional[float] = Field(default=None, ge=0, le=2)
-    max_tokens: Optional[int] = Field(default=None, ge=1)
+    max_tokens: Optional[int] = Field(default=None, ge=1, le=DB_INT_MAX)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
-class UpdateAgentConfigDTO(DTOBase):
+class UpdateAgentConfigDTO(RequestDTO):
     """Input for updating an agent configuration."""
 
     name: Optional[str] = Field(default=None, max_length=100)
     system_prompt: Optional[str] = None
     model: Optional[str] = Field(default=None, max_length=100)
     temperature: Optional[float] = Field(default=None, ge=0, le=2)
-    max_tokens: Optional[int] = Field(default=None, ge=1)
+    max_tokens: Optional[int] = Field(default=None, ge=1, le=DB_INT_MAX)
     metadata: Optional[dict[str, Any]] = None
 
 
@@ -328,10 +389,10 @@ class AgentConfigDTO(DTOBase):
 # ── Document DTOs ──────────────────────────────────────────────────
 
 
-class CreateDocumentDTO(DTOBase):
+class CreateDocumentDTO(RequestDTO):
     """Input for creating a document from an uploaded file asset."""
 
-    file_asset_id: int = Field(ge=1)
+    file_asset_id: int = Field(ge=1, le=DB_INT_MAX)
     title: Optional[str] = Field(default=None, max_length=255)
 
 

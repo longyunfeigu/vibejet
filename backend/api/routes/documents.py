@@ -11,7 +11,10 @@ from typing import Optional
 from fastapi import APIRouter, BackgroundTasks, Depends, Query
 
 from api.dependencies import get_current_user, get_document_service
+from api.utils.params import FilterText, PageNumber, ResourceId
 from application.dto import (
+    DB_INT_MAX,
+    DB_INT_MIN,
     CreateDocumentDTO,
     DeletedResourceDTO,
     DocumentContentDTO,
@@ -55,10 +58,10 @@ async def create_document(
     response_model=ApiResponse[PaginatedData[DocumentDTO]],
 )
 async def list_documents(
-    page: int = Query(1, ge=1),
+    page: PageNumber = 1,
     size: int = Query(default=settings.DEFAULT_PAGE_SIZE, ge=1, le=settings.MAX_PAGE_SIZE),
-    status: Optional[str] = Query(default=None, description="pending/parsing/ready/failed"),
-    file_asset_id: Optional[int] = Query(default=None),
+    status: Optional[FilterText] = Query(default=None, description="pending/parsing/ready/failed"),
+    file_asset_id: Optional[int] = Query(default=None, ge=DB_INT_MIN, le=DB_INT_MAX),
     user: UserDTO = Depends(get_current_user),
     service: DocumentApplicationService = Depends(get_document_service),
 ):
@@ -79,7 +82,7 @@ async def list_documents(
     response_model=ApiResponse[DocumentDTO],
 )
 async def get_document(
-    document_id: int,
+    document_id: ResourceId,
     user: UserDTO = Depends(get_current_user),
     service: DocumentApplicationService = Depends(get_document_service),
 ):
@@ -93,7 +96,7 @@ async def get_document(
     response_model=ApiResponse[DocumentContentDTO],
 )
 async def get_document_content(
-    document_id: int,
+    document_id: ResourceId,
     user: UserDTO = Depends(get_current_user),
     service: DocumentApplicationService = Depends(get_document_service),
 ):
@@ -107,7 +110,7 @@ async def get_document_content(
     response_model=ApiResponse[DocumentDTO],
 )
 async def reparse_document(
-    document_id: int,
+    document_id: ResourceId,
     background_tasks: BackgroundTasks,
     user: UserDTO = Depends(get_current_user),
     service: DocumentApplicationService = Depends(get_document_service),
@@ -123,7 +126,7 @@ async def reparse_document(
     response_model=ApiResponse[DeletedResourceDTO],
 )
 async def delete_document(
-    document_id: int,
+    document_id: ResourceId,
     user: UserDTO = Depends(get_current_user),
     service: DocumentApplicationService = Depends(get_document_service),
 ):

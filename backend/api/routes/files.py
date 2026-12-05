@@ -8,6 +8,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Query
 
 from api.dependencies import get_current_user, get_file_asset_service
+from api.utils.params import FilterText, PageNumber, ResourceId
 from application.dto import DeletedResourceDTO, FileAccessURLRequestDTO, FileAssetDTO, UserDTO
 from application.services.file_asset_service import FileAssetApplicationService
 from core.config import settings
@@ -30,10 +31,10 @@ router = APIRouter(
     response_model=ApiResponse[PaginatedData[FileAssetDTO]],
 )
 async def list_files(
-    page: int = Query(1, ge=1),
+    page: PageNumber = 1,
     size: int = Query(default=settings.DEFAULT_PAGE_SIZE, ge=1, le=settings.MAX_PAGE_SIZE),
-    kind: Optional[str] = Query(default=None),
-    status: Optional[str] = Query(default="active"),
+    kind: Optional[FilterText] = Query(default=None),
+    status: Optional[FilterText] = Query(default="active"),
     signed: bool = Query(False, description="是否返回带签名的临时URL"),
     expires_in: int = Query(600, ge=60, le=3600, description="签名URL有效期(秒)"),
     current_user: UserDTO = Depends(get_current_user),
@@ -80,7 +81,7 @@ async def list_files(
     response_model=ApiResponse[FileAssetDTO],
 )
 async def get_file_detail(
-    asset_id: int,
+    asset_id: ResourceId,
     signed: bool = Query(False, description="是否返回带签名的临时URL"),
     expires_in: int = Query(600, ge=60, le=3600, description="签名URL有效期(秒)"),
     filename: Optional[str] = Query(None, description="下载/预览文件名，默认原始文件名"),
@@ -108,7 +109,7 @@ async def get_file_detail(
     response_model=ApiResponse[dict],
 )
 async def generate_preview_url(
-    asset_id: int,
+    asset_id: ResourceId,
     payload: FileAccessURLRequestDTO,
     current_user: UserDTO = Depends(get_current_user),
     service: FileAssetApplicationService = Depends(get_file_asset_service),
@@ -129,7 +130,7 @@ async def generate_preview_url(
     response_model=ApiResponse[dict],
 )
 async def generate_download_url(
-    asset_id: int,
+    asset_id: ResourceId,
     payload: FileAccessURLRequestDTO,
     current_user: UserDTO = Depends(get_current_user),
     service: FileAssetApplicationService = Depends(get_file_asset_service),
@@ -150,7 +151,7 @@ async def generate_download_url(
     response_model=ApiResponse[DeletedResourceDTO],
 )
 async def delete_file(
-    asset_id: int,
+    asset_id: ResourceId,
     current_user: UserDTO = Depends(get_current_user),
     service: FileAssetApplicationService = Depends(get_file_asset_service),
 ):

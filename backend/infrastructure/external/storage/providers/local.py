@@ -355,7 +355,7 @@ class LocalProvider(AdvancedStorageProvider):
         """Start multipart upload (returns key as upload ID)."""
         # For local storage, we use the key as upload ID
         # Create a temp file for accumulating parts
-        temp_path = self.base_path / ".uploads" / key
+        temp_path = self._multipart_temp_path(key)
 
         def _prepare() -> None:
             temp_path.parent.mkdir(parents=True, exist_ok=True)
@@ -368,7 +368,7 @@ class LocalProvider(AdvancedStorageProvider):
         self, key: str, upload_id: str, part_number: int, data: bytes
     ) -> str:
         """Upload part (append to temp file)."""
-        temp_path = self.base_path / ".uploads" / upload_id
+        temp_path = self._multipart_temp_path(upload_id)
 
         # Append data to temp file
         async with aiofiles.open(temp_path, "ab") as f:
@@ -383,7 +383,7 @@ class LocalProvider(AdvancedStorageProvider):
         self, upload_id: str, key: str, parts: list[dict]
     ) -> UploadResult:
         """Complete multipart upload (move temp file to final location)."""
-        temp_path = self.base_path / ".uploads" / upload_id
+        temp_path = self._multipart_temp_path(upload_id)
         final_path = self._safe_path(key)
 
         # 落盘移动 + stat 是阻塞 IO，整体卸载线程池
@@ -404,7 +404,7 @@ class LocalProvider(AdvancedStorageProvider):
 
     async def multipart_upload_abort(self, upload_id: str, key: str) -> None:
         """Abort multipart upload (remove the accumulating temp file)."""
-        temp_path = self.base_path / ".uploads" / upload_id
+        temp_path = self._multipart_temp_path(upload_id)
         with contextlib.suppress(FileNotFoundError):
             await aiofiles.os.remove(temp_path)
 
@@ -481,6 +481,19 @@ class LocalProvider(AdvancedStorageProvider):
         except Exception:
             raise ValidationError(f"Invalid path: {key}")
 
+        return path
+
+    def _multipart_temp_path(self, upload_id: str) -> Path:
+        """分片上传的临时文件，只能是 ``.uploads/`` 里面的文件。
+
+        upload_id 就是调用方给的 key；带 ``..`` 的 key 不拦的话，追加、移动、删除会落到
+        别的对象上，甚至落到存储根目录之外。只在字符串层面消掉 ``..``，不访问文件系统：
+        ``.uploads`` 本身是软链接（比如指到另一块盘）的部署照旧能用。
+        """
+        staging = self.base_path / ".uploads"
+        path = Path(os.path.normpath(staging / upload_id.lstrip("/")))
+        if staging not in path.parents:
+            raise ValidationError(f"Invalid path: {upload_id}")
         return path
 
     def _metadata_path(self, file_path: Path) -> Path:

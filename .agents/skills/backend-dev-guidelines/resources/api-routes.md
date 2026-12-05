@@ -24,6 +24,12 @@ Use this for `backend/api/routes/`, `backend/api/dependencies.py`, route registr
 - Use `settings.DEFAULT_PAGE_SIZE` and `settings.MAX_PAGE_SIZE` for standard pagination when applicable.
 - Operational endpoint: raw JSON is allowed only for health, metrics, root, or explicit operational APIs.
 
+## Input Bounds
+
+- Path ids use `ResourceId`, page numbers `PageNumber`, and text filters compared with a text column `FilterText` (`backend/api/utils/params.py`). Any other integer path/query param needs both bounds, inside `DB_INT_MIN..DB_INT_MAX`.
+- A request body whose fields get stored derives from `RequestDTO` (`backend/application/dto.py`), not `DTOBase`.
+- `backend/tests/test_property_contracts_invariants.py` enforces the integer bounds and the `RequestDTO` base on every route of the app. `FilterText` has no app-wide check: when you add a text filter, add its NUL case to that route's test. The reasons are in `docs/project/api/conventions.md`.
+
 ## Auth
 
 - New business endpoints are protected by default.

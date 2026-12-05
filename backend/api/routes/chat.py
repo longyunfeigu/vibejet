@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends
 from starlette.responses import StreamingResponse
 
 from api.dependencies import get_chat_service, get_current_user
+from api.utils.params import ResourceId
 from application.dto import ChatRequestDTO, UserDTO
 from application.services.chat_service import ChatApplicationService
 from core.i18n import t
@@ -20,7 +21,7 @@ router = APIRouter(tags=["聊天"], dependencies=[Depends(get_current_user)])
     summary="发送消息（支持 SSE 流式）",
 )
 async def chat(
-    conversation_id: int,
+    conversation_id: ResourceId,
     payload: ChatRequestDTO,
     current_user: UserDTO = Depends(get_current_user),
     service: ChatApplicationService = Depends(get_chat_service),

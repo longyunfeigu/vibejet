@@ -50,6 +50,20 @@ this base library.
   上游 LLM 故障→502、超时→504；依赖能力未配置（LLM、某个 OAuth provider）→
   `SERVICE_UNAVAILABLE (40003)` / 503（message 不含配置项名，原因只进服务端日志）。
 - 401 响应附带 `WWW-Authenticate: Bearer` 头。
+- **下面这些数据库装不下的输入在入口就是 422**，不留到驱动报错变成 500
+  （这是一份已覆盖的清单，不是"任何输入都不会 500"的保证）：
+  - 整数（主键和 INTEGER 列在 PostgreSQL 上是 32 位）：路径里的资源 id、`file_asset_id` 过滤参数、
+    `/storage/complete` 的 `id` 限定在 −2³¹ … 2³¹−1；`page`、`skip`、请求体里的 `file_asset_id`、
+    agent-config 的 `max_tokens` 上限为 2³¹−1（下限照旧）。超出范围的 id 是 422 而不是 404；
+    范围内查不到的 id（含 0 和负数）仍是 404。聊天请求的 `max_tokens` 不落库，不设上限。
+    路由参数用 `backend/api/utils/params.py` 的 `ResourceId` / `PageNumber`。
+  - 文本：会落库的请求体继承 `RequestDTO`（`backend/application/dto.py`）——任何字段里出现不成对的代理字符
+    （"半个 emoji"，含 `metadata` 的键和各层值）、或字符串字段里出现空字符（U+0000）→ 422。
+    密码字段不查空字符（只做哈希，不落成文本；半个 emoji 照样拒绝）；`metadata` 值里的空字符 JSON 列存得下，也不查。
+    拿去和文本列比较的查询参数（`status`、`kind`）用 `FilterText`，含空字符 → 422。
+  - 落库的 JSON 字段（`metadata`）：对象 / 数组最多嵌套 64 层（`MAX_JSON_DEPTH`；再深存得进去，
+    但带这一行的响应序列化不出来），里面不能有 NaN / Infinity（PostgreSQL 的 json 列不收）→ 422。
+  - 这些检查只拦新请求。库里已经有的半个 emoji / 超深 `metadata` 行不会被修复，带它的响应仍是 500，要清数据。
 
 ## 鉴权与归属
 

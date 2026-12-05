@@ -5,7 +5,9 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Query
 
 from api.dependencies import get_conversation_service, get_current_user
+from api.utils.params import FilterText, PageNumber, ResourceId
 from application.dto import (
+    DB_INT_MAX,
     AgentConfigDTO,
     ConversationDTO,
     CreateAgentConfigDTO,
@@ -52,9 +54,9 @@ async def create_conversation(
     response_model=ApiResponse[PaginatedData[ConversationDTO]],
 )
 async def list_conversations(
-    page: int = Query(1, ge=1),
+    page: PageNumber = 1,
     size: int = Query(default=settings.DEFAULT_PAGE_SIZE, ge=1, le=settings.MAX_PAGE_SIZE),
-    status: str | None = Query(default=None),
+    status: FilterText | None = Query(default=None),
     current_user: UserDTO = Depends(get_current_user),
     service: ConversationApplicationService = Depends(get_conversation_service),
 ):
@@ -71,7 +73,7 @@ async def list_conversations(
     response_model=ApiResponse[ConversationDTO],
 )
 async def get_conversation(
-    conversation_id: int,
+    conversation_id: ResourceId,
     current_user: UserDTO = Depends(get_current_user),
     service: ConversationApplicationService = Depends(get_conversation_service),
 ):
@@ -85,7 +87,7 @@ async def get_conversation(
     response_model=ApiResponse[ConversationDTO],
 )
 async def update_conversation(
-    conversation_id: int,
+    conversation_id: ResourceId,
     payload: UpdateConversationDTO,
     current_user: UserDTO = Depends(get_current_user),
     service: ConversationApplicationService = Depends(get_conversation_service),
@@ -100,7 +102,7 @@ async def update_conversation(
     response_model=ApiResponse[DeletedResourceDTO],
 )
 async def delete_conversation(
-    conversation_id: int,
+    conversation_id: ResourceId,
     current_user: UserDTO = Depends(get_current_user),
     service: ConversationApplicationService = Depends(get_conversation_service),
 ):
@@ -114,8 +116,8 @@ async def delete_conversation(
     response_model=ApiResponse[PaginatedData[MessageDTO_Agent]],
 )
 async def list_messages(
-    conversation_id: int,
-    page: int = Query(1, ge=1),
+    conversation_id: ResourceId,
+    page: PageNumber = 1,
     size: int = Query(default=100, ge=1, le=500),
     current_user: UserDTO = Depends(get_current_user),
     service: ConversationApplicationService = Depends(get_conversation_service),
@@ -133,8 +135,8 @@ async def list_messages(
     response_model=ApiResponse[list[RunDTO]],
 )
 async def list_runs(
-    conversation_id: int,
-    skip: int = Query(0, ge=0),
+    conversation_id: ResourceId,
+    skip: int = Query(0, ge=0, le=DB_INT_MAX),
     limit: int = Query(50, ge=1, le=100),
     current_user: UserDTO = Depends(get_current_user),
     service: ConversationApplicationService = Depends(get_conversation_service),
@@ -167,7 +169,7 @@ async def create_agent_config(
     response_model=ApiResponse[PaginatedData[AgentConfigDTO]],
 )
 async def list_agent_configs(
-    page: int = Query(1, ge=1),
+    page: PageNumber = 1,
     size: int = Query(default=settings.DEFAULT_PAGE_SIZE, ge=1, le=settings.MAX_PAGE_SIZE),
     service: ConversationApplicationService = Depends(get_conversation_service),
 ):
@@ -182,7 +184,7 @@ async def list_agent_configs(
     response_model=ApiResponse[AgentConfigDTO],
 )
 async def get_agent_config(
-    config_id: int,
+    config_id: ResourceId,
     service: ConversationApplicationService = Depends(get_conversation_service),
 ):
     config = await service.get_agent_config(config_id)
@@ -195,7 +197,7 @@ async def get_agent_config(
     response_model=ApiResponse[AgentConfigDTO],
 )
 async def update_agent_config(
-    config_id: int,
+    config_id: ResourceId,
     payload: UpdateAgentConfigDTO,
     service: ConversationApplicationService = Depends(get_conversation_service),
 ):
@@ -209,7 +211,7 @@ async def update_agent_config(
     response_model=ApiResponse[DeletedResourceDTO],
 )
 async def delete_agent_config(
-    config_id: int,
+    config_id: ResourceId,
     service: ConversationApplicationService = Depends(get_conversation_service),
 ):
     await service.delete_agent_config(config_id)
