@@ -118,9 +118,14 @@ class DatabaseSettings(BaseModel):
     pool_size: int = 5
     max_overflow: int = 10
     pool_timeout: float = 30.0
-    # pre_ping 在取出连接时探活（代价极小），配合 recycle 兜住服务端空闲超时/
-    # 故障切换后的死连接；recycle 需低于服务端/代理的空闲断链阈值
+    # pre_ping 在取出连接时探活，配合 recycle 兜住服务端空闲超时/故障切换后的死连接；
+    # recycle 需低于服务端/代理的空闲断链阈值
     pool_pre_ping: bool = True
+    # 只探在池里闲置超过这么多秒的连接（一次探活在 asyncpg 上是三次往返，热连接不值得付）。
+    # 必须远小于链路上最短的空闲断链时间（负载均衡/连接代理通常是几分钟）。
+    # 代价：数据库重启/切换后每个进程会有一个请求失败（见 infrastructure/database.py）；
+    # 0 = 每次取出都探（SQLAlchemy 自带行为，切换后不丢请求）
+    pool_pre_ping_idle_seconds: float = 10.0
     pool_recycle: int = 1800
 
 

@@ -4,12 +4,19 @@
 
 import asyncio
 import os
+import time
 from pathlib import Path
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncGenerator, Callable
 
 from sqlalchemy import event
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.exc import InvalidatePoolError
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from alembic import command
 from alembic.config import Config
@@ -45,6 +52,16 @@ def _build_async_url(database_url: str) -> str:
     return str(url.set(drivername=async_driver))
 
 
+def _uses_idle_pre_ping(async_url: str) -> bool:
+    """探活是否走 _install_idle_pre_ping（只探闲置过的连接），而不是 SQLAlchemy 自带的每次都探。"""
+    db = settings.database
+    return (
+        not make_url(async_url).drivername.startswith("sqlite")
+        and db.pool_pre_ping
+        and db.pool_pre_ping_idle_seconds > 0
+    )
+
+
 def _engine_kwargs(async_url: str) -> dict[str, Any]:
     """构造引擎参数：池配置只对网络型数据库下发。
 
@@ -55,7 +72,7 @@ def _engine_kwargs(async_url: str) -> dict[str, Any]:
     if not make_url(async_url).drivername.startswith("sqlite"):
         db = settings.database
         kwargs.update(
-            pool_pre_ping=db.pool_pre_ping,
+            pool_pre_ping=db.pool_pre_ping and not _uses_idle_pre_ping(async_url),
             pool_recycle=db.pool_recycle,
             pool_size=db.pool_size,
             max_overflow=db.max_overflow,
@@ -64,15 +81,69 @@ def _engine_kwargs(async_url: str) -> dict[str, Any]:
     return kwargs
 
 
-_async_url = _build_async_url(settings.database.url)
-engine = create_async_engine(_async_url, **_engine_kwargs(_async_url))
+_CHECKED_IN_AT = "checked_in_at"
+
+
+def _install_idle_pre_ping(
+    target: AsyncEngine, idle_seconds: float, *, clock: Callable[[], float] = time.time
+) -> None:
+    """取出连接时探活，但只探在池里闲置超过 idle_seconds 的连接。
+
+    SQLAlchemy 自带的 pool_pre_ping 每次取出都探，asyncpg 上一次探活是三次往返
+    （BEGIN、空语句、ROLLBACK）；一个带鉴权的读接口取两次连接，就多出六次往返。
+    探活要防的是空闲超时和故障切换留下的死连接。刚还回来的连接不会是前者，所以空闲断链
+    仍然对调用方不可见。后者有代价：数据库重启/切换后，拿到热连接的请求会失败，直到
+    SQLAlchemy 检测到第一个断连、把整池作废为止——顺序请求下实测丢 1 个，并发时在那之前
+    已经拿到死连接的请求都会失败（上限是池里的连接数）；每次都探则是 0 个。不接受这个
+    代价就把 DATABASE__POOL_PRE_PING_IDLE_SECONDS 设为 0。
+    例外：SQLAlchemy 用时间戳的 `<` 判断要不要整池作废，上次作废时在同一时钟刻度里新建的
+    那条连接再断时不触发整池作废，要等下一条连接断（自带 pre_ping 走同一段代码；
+    tests/test_property_chat_db_bugs.py 的同刻度反例复现了它）。
+
+    用墙上时钟（与 SQLAlchemy 自己判断 pool_recycle 的时钟一致）：单调时钟在机器休眠期间
+    不走，唤醒后的死连接会被误判成刚用过。
+
+    checkout/checkin 是每请求各两次的最热路径：监听里只有一次时钟读取和一次字典读写，
+    不要往里加日志。
+    """
+    sync_engine = target.sync_engine
+    dialect = sync_engine.dialect
+
+    @event.listens_for(sync_engine, "checkin")
+    def _stamp_checkin(dbapi_connection, connection_record) -> None:
+        connection_record.info[_CHECKED_IN_AT] = clock()
+
+    @event.listens_for(sync_engine, "checkout")
+    def _ping_if_idle(dbapi_connection, connection_record, connection_proxy) -> None:
+        checked_in_at = connection_record.info.get(_CHECKED_IN_AT)
+        # 没有时间戳 = 刚建好还没还过池的新连接，不用探
+        if checked_in_at is None or clock() - checked_in_at < idle_seconds:
+            return
+        try:
+            alive = dialect.do_ping(dbapi_connection)
+        except dialect.loaded_dbapi.Error as err:
+            if not dialect.is_disconnect(err, dbapi_connection, None):
+                raise
+            alive = False
+        if not alive:
+            # 与自带 pre_ping 探活失败时一致：整池作废，池随即换一条新连接重试本次取出
+            raise InvalidatePoolError()
+
+
+def _create_engine(async_url: str) -> AsyncEngine:
+    new_engine = create_async_engine(async_url, **_engine_kwargs(async_url))
+    if _uses_idle_pre_ping(async_url):
+        _install_idle_pre_ping(new_engine, settings.database.pool_pre_ping_idle_seconds)
+    return new_engine
+
+
+engine = _create_engine(_build_async_url(settings.database.url))
 
 
 # 池健康可观测分工：利用率/容量走既有 Prometheus gauges
 # （core/observability/metrics.collect_db_pool_metrics，经 /metrics 拉取），
 # 这里只补事件型信号——invalidate 意味着连接被判死（服务端掐断/故障切换），
-# 属 WARNING 级异常事件。不挂 checkout/checkin 监听：那是每请求两次的最热路径，
-# 任何 eager 求值的日志参数都会变成常态开销。
+# 属 WARNING 级异常事件。
 @event.listens_for(engine.sync_engine, "invalidate")
 def _on_pool_invalidate(dbapi_connection, connection_record, exception) -> None:
     _pool_logger.warning(
