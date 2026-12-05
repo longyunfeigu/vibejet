@@ -49,7 +49,6 @@ def workflow_fingerprint(root: Path) -> str:
     for relative in (
         "AGENTS.md",
         "docs/reference/guides/ai-workflow.md",
-        ".agents/skills/skill-rules.json",
     ):
         path = root / relative
         if path.is_file():

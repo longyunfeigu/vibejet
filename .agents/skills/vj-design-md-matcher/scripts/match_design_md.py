@@ -11,11 +11,10 @@ import shutil
 import sys
 import urllib.error
 import urllib.request
-from urllib.parse import urljoin
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Iterable
-
+from urllib.parse import urljoin
 
 DEFAULT_REPO = "VoltAgent/awesome-design-md"
 DEFAULT_REF = "main"
@@ -55,7 +54,8 @@ def fetch_text(url: str, timeout: int = 20) -> str:
     token = os.environ.get("GITHUB_TOKEN")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    # URL 都以本文件顶部的 https 常量（vibeui / GitHub）为基拼出；相对路径部分来自设计目录数据
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310
         return response.read().decode("utf-8", errors="replace")
 
 
@@ -118,7 +118,12 @@ def vibeui_candidate(entry: dict[str, object], cache_root: Path | None = None) -
     if not isinstance(files, dict):
         files = {}
     source_path = str(files.get("design") or "")
-    category = str(entry.get("categoryLabelEn") or entry.get("categoryLabelZh") or entry.get("categoryKey") or "Uncategorized")
+    category = str(
+        entry.get("categoryLabelEn")
+        or entry.get("categoryLabelZh")
+        or entry.get("categoryKey")
+        or "Uncategorized"
+    )
     source = str(source_site.get("url") or "")
     search_terms = entry.get("searchTerms") or []
     if not isinstance(search_terms, list):
@@ -141,7 +146,9 @@ def vibeui_candidate(entry: dict[str, object], cache_root: Path | None = None) -
         description=str(entry.get("summary") or ""),
         source=source,
         source_path=source_path,
-        search_text=" ".join(str(item) for item in [*overview, *key_characteristics, *search_terms]),
+        search_text=" ".join(
+            str(item) for item in [*overview, *key_characteristics, *search_terms]
+        ),
         design_url=design_url,
         source_mode=source_mode,
     )
@@ -163,7 +170,9 @@ def list_local_slugs(local_path: Path) -> list[str]:
 
 
 def read_local_design(local_path: Path, slug: str) -> str:
-    return (local_design_dir(local_path) / slug / "DESIGN.md").read_text(encoding="utf-8", errors="replace")
+    return (local_design_dir(local_path) / slug / "DESIGN.md").read_text(
+        encoding="utf-8", errors="replace"
+    )
 
 
 def read_local_readme(local_path: Path) -> str:
@@ -176,7 +185,9 @@ def read_local_readme(local_path: Path) -> str:
     return ""
 
 
-def read_local_catalog(local_path: Path) -> tuple[dict[str, object], list[dict[str, object]]] | None:
+def read_local_catalog(
+    local_path: Path,
+) -> tuple[dict[str, object], list[dict[str, object]]] | None:
     catalog = local_path / "catalog.json"
     if not catalog.exists():
         return None
@@ -188,7 +199,10 @@ def local_cache_available(cache_path: Path) -> bool:
     catalog = read_local_catalog(cache_path)
     if catalog:
         _meta, designs = catalog
-        return any((cache_path / "entries" / str(entry.get("slug")) / "DESIGN.md").exists() for entry in designs)
+        return any(
+            (cache_path / "entries" / str(entry.get("slug")) / "DESIGN.md").exists()
+            for entry in designs
+        )
     try:
         return bool(list_local_slugs(cache_path))
     except SystemExit:
@@ -224,8 +238,10 @@ def download_cache(args: argparse.Namespace) -> int:
 
     designs_js = fetch_text(VIBEUI_DESIGNS_URL)
     meta, designs = parse_vibeui_designs_js(designs_js)
-    write_text(tmp_root / "site-assets" / "designs.js", designs_js)
-    write_text(tmp_root / "catalog.json", json.dumps({"meta": meta, "designs": designs}, ensure_ascii=False, indent=2) + "\n")
+    write_text(
+        tmp_root / "catalog.json",
+        json.dumps({"meta": meta, "designs": designs}, ensure_ascii=False, indent=2) + "\n",
+    )
     slugs = [str(entry.get("slug")) for entry in designs]
 
     failures: list[dict[str, str]] = []
@@ -257,7 +273,9 @@ def download_cache(args: argparse.Namespace) -> int:
         "slugs": slugs,
         "categoryCounts": meta.get("categoryCounts", {}),
     }
-    write_text(tmp_root / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+    write_text(
+        tmp_root / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+    )
 
     if cache_root.exists():
         shutil.rmtree(str(cache_root))
@@ -324,13 +342,98 @@ def infer_signals(query: str) -> dict[str, float]:
             "表格",
             "筛选",
         ],
-        "content": ["docs", "document", "knowledge", "editor", "cms", "content", "training", "课程", "知识", "文档", "编辑", "素材"],
-        "technical": ["api", "developer", "code", "database", "infra", "devops", "monitoring", "llm", "agent", "开发", "接口", "模型"],
-        "finance": ["payment", "bank", "trading", "finance", "crypto", "billing", "invoice", "支付", "金融", "账单"],
-        "consumer": ["retail", "shopping", "marketplace", "travel", "music", "social", "consumer", "电商", "零售", "消费"],
-        "creative": ["design", "canvas", "creative", "collaboration", "prototype", "media", "设计", "画布", "创意", "协作"],
-        "marketing": ["landing", "brand", "campaign", "hero", "marketing", "官网", "品牌", "营销", "首页"],
-        "analytics": ["analytics", "dashboard", "heatmap", "heat map", "drill", "monitoring", "kpi", "metrics", "chart", "bi", "仪表盘", "分析", "指标", "监控", "热图"],
+        "content": [
+            "docs",
+            "document",
+            "knowledge",
+            "editor",
+            "cms",
+            "content",
+            "training",
+            "课程",
+            "知识",
+            "文档",
+            "编辑",
+            "素材",
+        ],
+        "technical": [
+            "api",
+            "developer",
+            "code",
+            "database",
+            "infra",
+            "devops",
+            "monitoring",
+            "llm",
+            "agent",
+            "开发",
+            "接口",
+            "模型",
+        ],
+        "finance": [
+            "payment",
+            "bank",
+            "trading",
+            "finance",
+            "crypto",
+            "billing",
+            "invoice",
+            "支付",
+            "金融",
+            "账单",
+        ],
+        "consumer": [
+            "retail",
+            "shopping",
+            "marketplace",
+            "travel",
+            "music",
+            "social",
+            "consumer",
+            "电商",
+            "零售",
+            "消费",
+        ],
+        "creative": [
+            "design",
+            "canvas",
+            "creative",
+            "collaboration",
+            "prototype",
+            "media",
+            "设计",
+            "画布",
+            "创意",
+            "协作",
+        ],
+        "marketing": [
+            "landing",
+            "brand",
+            "campaign",
+            "hero",
+            "marketing",
+            "官网",
+            "品牌",
+            "营销",
+            "首页",
+        ],
+        "analytics": [
+            "analytics",
+            "dashboard",
+            "heatmap",
+            "heat map",
+            "drill",
+            "monitoring",
+            "kpi",
+            "metrics",
+            "chart",
+            "bi",
+            "仪表盘",
+            "分析",
+            "指标",
+            "监控",
+            "热图",
+        ],
         "style": ["style", "template", "visual", "aesthetic", "ui style", "风格", "模板", "视觉"],
     }
     for signal, keywords in keyword_groups.items():
@@ -338,8 +441,19 @@ def infer_signals(query: str) -> dict[str, float]:
     return signals
 
 
-def score_candidate(candidate: Candidate, doc: str, query: str, query_tokens: set[str], signals: dict[str, float]) -> Candidate:
-    haystack = " ".join([candidate.name, candidate.slug, candidate.category, candidate.description, candidate.search_text, doc[:6000]]).lower()
+def score_candidate(
+    candidate: Candidate, doc: str, query: str, query_tokens: set[str], signals: dict[str, float]
+) -> Candidate:
+    haystack = " ".join(
+        [
+            candidate.name,
+            candidate.slug,
+            candidate.category,
+            candidate.description,
+            candidate.search_text,
+            doc[:6000],
+        ]
+    ).lower()
     hay_tokens = tokenize(haystack)
     overlap = len(query_tokens & hay_tokens)
 
@@ -352,10 +466,22 @@ def score_candidate(candidate: Candidate, doc: str, query: str, query_tokens: se
     slug = candidate.slug.lower()
 
     if signals["admin"]:
-        if any(term in category for term in ["productivity", "saas", "developer", "backend", "design"]):
+        if any(
+            term in category for term in ["productivity", "saas", "developer", "backend", "design"]
+        ):
             score += 6
             reasons.append("admin/SaaS category fit")
-        if slug in {"linear.app", "airtable", "notion", "intercom", "sentry", "clickhouse", "figma", "mintlify", "slack"}:
+        if slug in {
+            "linear.app",
+            "airtable",
+            "notion",
+            "intercom",
+            "sentry",
+            "clickhouse",
+            "figma",
+            "mintlify",
+            "slack",
+        }:
             score += 5
             reasons.append("strong admin workflow precedent")
         if slug in {"linear.app", "airtable", "sentry", "clickhouse"}:
@@ -376,29 +502,39 @@ def score_candidate(candidate: Candidate, doc: str, query: str, query_tokens: se
         if any(term in category for term in ["developer", "backend", "ai"]):
             score += 5
             reasons.append("technical product fit")
-        if slug in {"linear.app", "sentry", "clickhouse", "supabase", "vercel", "cursor", "mintlify"}:
+        if slug in {
+            "linear.app",
+            "sentry",
+            "clickhouse",
+            "supabase",
+            "vercel",
+            "cursor",
+            "mintlify",
+        }:
             score += 3
 
-    if signals["finance"]:
-        if any(term in category for term in ["fintech", "crypto"]):
-            score += 7
-            reasons.append("finance category fit")
+    if signals["finance"] and any(term in category for term in ["fintech", "crypto"]):
+        score += 7
+        reasons.append("finance category fit")
 
-    if signals["consumer"]:
-        if any(term in category for term in ["e-commerce", "media", "consumer"]):
-            score += 5
-            reasons.append("consumer category fit")
+    if signals["consumer"] and any(
+        term in category for term in ["e-commerce", "media", "consumer"]
+    ):
+        score += 5
+        reasons.append("consumer category fit")
 
-    if signals["creative"]:
-        if any(term in category for term in ["design", "creative"]):
-            score += 5
-            reasons.append("creative workflow fit")
+    if signals["creative"] and any(term in category for term in ["design", "creative"]):
+        score += 5
+        reasons.append("creative workflow fit")
 
     if signals["marketing"]:
         if any(term in category for term in ["landing", "template"]):
             score += 9
             reasons.append("landing template fit")
-        if any(term in haystack for term in ["marketing", "hero", "editorial", "cinematic", "photography"]):
+        if any(
+            term in haystack
+            for term in ["marketing", "hero", "editorial", "cinematic", "photography"]
+        ):
             score += 4
             reasons.append("marketing surface fit")
 
@@ -406,14 +542,24 @@ def score_candidate(candidate: Candidate, doc: str, query: str, query_tokens: se
         if any(term in category for term in ["analytics", "dashboard"]):
             score += 10
             reasons.append("analytics template fit")
-        if any(term in haystack for term in ["dashboard", "analytics", "heatmap", "kpi", "metrics", "monitoring", "drill-down"]):
+        if any(
+            term in haystack
+            for term in [
+                "dashboard",
+                "analytics",
+                "heatmap",
+                "kpi",
+                "metrics",
+                "monitoring",
+                "drill-down",
+            ]
+        ):
             score += 5
             reasons.append("analytics keyword fit")
 
-    if signals["style"]:
-        if slug.startswith("uiuxpro-") or "template" in category:
-            score += 6
-            reasons.append("style template fit")
+    if signals["style"] and (slug.startswith("uiuxpro-") or "template" in category):
+        score += 6
+        reasons.append("style template fit")
 
     if re.search(r"\b(table|dashboard|filter|status|review|workflow|admin)\b", haystack):
         score += 2
@@ -486,7 +632,9 @@ def load_remote_index(args: argparse.Namespace) -> tuple[dict[str, Candidate], l
     return candidates, slugs
 
 
-def load_index(args: argparse.Namespace) -> tuple[dict[str, Candidate], list[str], Path | None, bool]:
+def load_index(
+    args: argparse.Namespace,
+) -> tuple[dict[str, Candidate], list[str], Path | None, bool]:
     local: Path | None = Path(args.local).expanduser() if args.local else None
     if not local and not args.no_cache:
         cache = cache_path_for_args(args)
@@ -509,7 +657,9 @@ def load_index(args: argparse.Namespace) -> tuple[dict[str, Candidate], list[str
     return candidates, slugs, None, True
 
 
-def merge_remote_missing(args: argparse.Namespace, candidates: dict[str, Candidate], slugs: list[str]) -> tuple[dict[str, Candidate], list[str]]:
+def merge_remote_missing(
+    args: argparse.Namespace, candidates: dict[str, Candidate], slugs: list[str]
+) -> tuple[dict[str, Candidate], list[str]]:
     if args.offline:
         return candidates, slugs
     try:
@@ -546,7 +696,9 @@ def load_remote_candidate(args: argparse.Namespace, slug: str) -> Candidate:
     return candidate
 
 
-def read_design_doc(args: argparse.Namespace, candidate: Candidate, local: Path | None, allow_remote: bool) -> str:
+def read_design_doc(
+    args: argparse.Namespace, candidate: Candidate, local: Path | None, allow_remote: bool
+) -> str:
     if candidate.source_mode == "local" and local:
         try:
             local_design = Path(candidate.design_url)
@@ -578,7 +730,9 @@ def rank(args: argparse.Namespace) -> list[Candidate]:
     prelim: list[Candidate] = []
     for slug in slugs:
         candidate = candidates[slug]
-        metadata = " ".join([candidate.name, candidate.slug, candidate.category, candidate.description])
+        metadata = " ".join(
+            [candidate.name, candidate.slug, candidate.category, candidate.description]
+        )
         prelim.append(score_candidate(candidate, metadata, query, query_tokens, signals))
     prelim.sort(key=lambda item: item.score, reverse=True)
 
@@ -591,7 +745,11 @@ def rank(args: argparse.Namespace) -> list[Candidate]:
             doc = ""
         enriched.append(score_candidate(candidate, doc, query, query_tokens, signals))
 
-    untouched = [candidate for candidate in prelim[args.max_docs :] if candidate.slug not in {item.slug for item in enriched}]
+    untouched = [
+        candidate
+        for candidate in prelim[args.max_docs :]
+        if candidate.slug not in {item.slug for item in enriched}
+    ]
     ranked = enriched + untouched
     ranked.sort(key=lambda item: item.score, reverse=True)
     return ranked[: args.limit]
@@ -624,14 +782,34 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--query", help="Inline product description or matching query")
     parser.add_argument("--local", help="Local awesome-design-md repo root or design-md directory")
     parser.add_argument("--cache", help=f"Cache directory, default {DEFAULT_CACHE}")
-    parser.add_argument("--download-cache", action="store_true", help="Download vibeui catalog metadata and every DESIGN.md into the cache, then exit")
-    parser.add_argument("--no-cache", action="store_true", help="Do not use the bundled cache automatically")
-    parser.add_argument("--offline", action="store_true", help="Use local/cache only; fail instead of falling back to network")
-    parser.add_argument("--source", choices=["vibeui", "github"], default="vibeui", help="Network matching source, default vibeui; cache download uses vibeui")
+    parser.add_argument(
+        "--download-cache",
+        action="store_true",
+        help="Download vibeui catalog metadata and every DESIGN.md into the cache, then exit",
+    )
+    parser.add_argument(
+        "--no-cache", action="store_true", help="Do not use the bundled cache automatically"
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Use local/cache only; fail instead of falling back to network",
+    )
+    parser.add_argument(
+        "--source",
+        choices=["vibeui", "github"],
+        default="vibeui",
+        help="Network matching source, default vibeui; cache download uses vibeui",
+    )
     parser.add_argument("--repo", default=DEFAULT_REPO, help=f"GitHub repo, default {DEFAULT_REPO}")
     parser.add_argument("--ref", default=DEFAULT_REF, help=f"Git ref, default {DEFAULT_REF}")
     parser.add_argument("--limit", type=int, default=8, help="Number of candidates to output")
-    parser.add_argument("--max-docs", type=int, default=30, help="How many top metadata candidates to enrich by reading DESIGN.md")
+    parser.add_argument(
+        "--max-docs",
+        type=int,
+        default=30,
+        help="How many top metadata candidates to enrich by reading DESIGN.md",
+    )
     parser.add_argument("--json", action="store_true", help="Output JSON instead of Markdown")
     return parser.parse_args()
 
@@ -652,7 +830,13 @@ def main() -> int:
         return 1
 
     if args.json:
-        print(json.dumps([candidate_output(candidate) for candidate in candidates], ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                [candidate_output(candidate) for candidate in candidates],
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
     else:
         print_markdown(candidates)
     return 0
