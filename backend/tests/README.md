@@ -41,3 +41,28 @@ pytest + pytest-asyncio；从 `backend/` 目录运行：`uv run pytest tests/ -v
 | `test_service_unavailable.py`                                                          | 依赖能力未配置（LLM）渲染 503 `SERVICE_UNAVAILABLE`，不泄露配置项名                                                                                                                                                                                                                   |
 | `test_delete_response_shape.py`                                                        | 所有 DELETE 端点统一返回 `data = {id, deleted: true}`                                                                                                                                                                                                                                 |
 | `test_observability_fallback.py`                                                       | 可观测性降级路径                                                                                                                                                                                                                                                                      |
+
+## 性质测试（`test_property_*.py`）
+
+用 Hypothesis 写的两类测试，每个区域各一对文件；`conftest.py` 固定了用例（每次跑的是同一批输入），
+`HYPOTHESIS_PROFILE=explore uv run pytest tests/test_property_*.py` 换成随机输入去找新的反例。
+
+- `*_bugs.py`：修过的 bug 各对应一条性质，注释里写着修复提交（`# bug <sha>: …`）；把 bug 放回去测试就会红。
+- `*_invariants.py`：代码默认成立但没有类型保证的规则，注释里标了证据强度——
+  `PROVED-EXHAUSTIVE`（真实代码跑遍从代码里取出的有限全集）、`PROVED-MODEL`（确定性调度下跑遍所有交错，范围写在测试里）、
+  `PROVED-STATIC`（由构造保证）、`TESTED`（只是证据不是证明：抽样，或者跑遍了一个手工列出/手工截断的范围，范围写在方括号里）。
+- `xfail(strict=True)` 的用例是**已知反例**（注释标 `COUNTEREXAMPLE`）：规则目前不成立，生产代码没有改。修掉对应问题后该用例会变红，届时删掉 xfail 标记。
+  方括号里分号后面写的是怎么触发：`latent`（本仓库今天没有调用方或条件不满足）、`deliberate, pinned by …`（现有测试钉住的有意行为）、
+  `unverified on PostgreSQL`（只在 SQLite 上复现过）、`reproduced by hand on PostgreSQL 15 through the real app`
+  （用例本身跑 SQLite，另在真实 PostgreSQL 上手工重放过，后面写着那边有什么不同）；什么都没写表示今天就能通过请求触发。
+
+| 文件                                             | 区域                                                                      |
+| ------------------------------------------------ | ------------------------------------------------------------------------- |
+| `test_property_auth_api_{bugs,invariants}.py`    | 认证、OAuth、中间件、异常处理、限流、日志脱敏、i18n、指标                 |
+| `test_property_storage_{bugs,invariants}.py`     | 文件资产、存储 provider、上传/预签名、幂等                                |
+| `test_property_document_{bugs,invariants}.py`    | 文档状态机、解析领取与并发、解析器、归属                                  |
+| `test_property_chat_db_{bugs,invariants}.py`     | 会话/聊天（含 SSE 流）、agent 配置、LLM provider、UoW、分页、迁移、连接池 |
+| `test_property_messaging_cache_{bugs,invariants}.py` | Kafka 发布/消费、重试与 DLQ、Redis 缓存/锁、熔断、gRPC 拦截器、API client |
+| `test_property_contracts_invariants.py`          | 同一事实的两处描述互相对得上：配置↔`env.example`、路由↔API 文档、ORM↔数据文档、前端/e2e 调用↔后端路由 |
+
+同一区域的两个文件多数共用测试替身（一个文件从另一个 import），改名或删除前先看 import。

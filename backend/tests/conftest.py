@@ -12,6 +12,8 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
 import pytest
+from hypothesis import HealthCheck
+from hypothesis import settings as hypothesis_settings
 from sqlalchemy import MetaData
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -23,6 +25,23 @@ from sqlalchemy.pool import StaticPool
 
 # Mandatory secret key for settings validation (must pass weak-value + min-length checks)
 os.environ.setdefault("SECRET_KEY", "unit-test-only-secret-key-0123456789abcdef")
+
+# Property tests (test_property_*.py) run the same examples on every run, so a red build always
+# means the code changed, never that the dice did. HYPOTHESIS_PROFILE=explore draws fresh random
+# examples instead: use it locally to hunt for new counterexamples.
+# Slow example generation on a loaded machine is not a test failure, hence too_slow is off.
+_HYPOTHESIS_COMMON = {
+    "deadline": None,
+    "database": None,
+    "print_blob": True,
+    "suppress_health_check": [HealthCheck.too_slow],
+}
+hypothesis_settings.register_profile("fixed", derandomize=True, **_HYPOTHESIS_COMMON)
+hypothesis_settings.register_profile("explore", max_examples=2000, **_HYPOTHESIS_COMMON)
+# Any other value of the variable (it may be set for another project) means "fixed".
+hypothesis_settings.load_profile(
+    "explore" if os.environ.get("HYPOTHESIS_PROFILE") == "explore" else "fixed"
+)
 
 # Modules that need an optional extra at import time (via grpc_app / the provider under test),
 # so pytest.importorskip can't guard them; skip collecting them when the extra isn't installed.
