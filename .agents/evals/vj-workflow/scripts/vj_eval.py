@@ -279,12 +279,14 @@ def extract_final_message(runner: str, stdout: str) -> tuple[str, dict[str, Any]
     for line in stdout.splitlines():
         try:
             event = json.loads(line)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):  # not JSON, or JSON beyond the parser's limits
+            continue
+        if not isinstance(event, dict):  # a bare number, string, null or list is not an event
             continue
         events.append(event)
         if event.get("type") == "item.completed":
-            item = event.get("item", {})
-            if item.get("type") == "agent_message":
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
                 final = str(item.get("text", final))
     return final or stdout, {"events": events}
 
@@ -315,7 +317,8 @@ def extract_tokens(runner: str, payload: dict[str, Any] | None) -> int | None:
         return sum(ints) if ints else None
 
     for event in reversed(payload.get("events", [])):
-        usage = event.get("usage") or event.get("turn", {}).get("usage")
+        turn = event.get("turn")
+        usage = event.get("usage") or (turn.get("usage") if isinstance(turn, dict) else None)
         if isinstance(usage, dict):
             total = usage.get("total_tokens")
             if isinstance(total, int):

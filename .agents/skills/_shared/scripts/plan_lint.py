@@ -21,7 +21,8 @@
   L10 正文（代码块、行内代码和注释之外）不残留模板占位 {…} / YYYY-MM-DD
   L11 状态：有"待你定 / 待证据"的决定挡开工（或挡第 1 步，等于挡开工）时，状态不能是 ready / in-progress；
       --for-execution 时状态必须是 ready 或 in-progress
-  L12 前置计划：after 列出的计划文件要存在；--for-execution 时它们必须已是 done
+  L12 前置计划：after 列出的计划文件要存在（一行逗号分隔、[a, b]、每行一个 `- 项` 的写法都认）；
+      --for-execution 时它们必须已是 done
   L14 frontmatter `cases:`（prd-to-bdd 生成用例的目录）写了就必须存在；用例和验收的逐条对应由 plan_case_trace.py 查
   L15 frontmatter `impl:`（实现说明）写了就必须存在
   L13 --for-execution：vj-work 开工时写的"验收对应的测试"一节存在，每个"自动测试""浏览器"验收项都对应了测试，
@@ -73,16 +74,27 @@ def strip_comments(text: str) -> str:
 
 
 def split_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    # 带 BOM 存的文件（read_text("utf-8") 不会去掉它）：不去掉的话开头的 --- 认不出来，整段 frontmatter 丢失
+    text = text.removeprefix("\ufeff")
     if not text.startswith("---\n"):
         return {}, text
     end = text.find("\n---", 4)
     if end == -1:
         return {}, text
-    meta = {}
+    meta: dict[str, str] = {}
+    # after 是唯一的列表键：值留空时，紧跟着的 "- 项" 行是它的 YAML 块列表，并成逗号分隔的一个值
+    list_key = ""
     for line in text[4:end].splitlines():
         m = re.match(r"^([A-Za-z_]+):\s*[\"']?([^\"'#]*?)[\"']?\s*(?:#.*)?$", line)
         if m:
             meta[m.group(1)] = m.group(2).strip()
+            list_key = "after" if m.group(1) == "after" and not meta["after"] else ""
+            continue
+        item = re.match(r"^\s*-\s+[\"']?([^\"'#]*?)[\"']?\s*(?:#.*)?$", line)
+        if list_key and item:
+            meta[list_key] = ", ".join(x for x in (meta[list_key], item.group(1).strip()) if x)
+        elif line.strip() and not line.lstrip().startswith("#"):
+            list_key = ""
     return meta, text[end + 4 :]
 
 

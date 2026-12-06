@@ -1,7 +1,8 @@
 # Checklist Templates
 
 Templates for each feature type. Use as starting point during Step 2 of the
-[AI-Era Dev Workflow](../ai-era-dev-workflow.md).
+[development process](../dev-process-and-bug-fix.md) in the
+[AI-Era Developer Delivery Workflow](../README.md).
 
 | Type | Template | Use For |
 |------|----------|---------|

@@ -75,6 +75,4 @@ Both documents must be linked in the PR description before merging.
 
 ## Related Standards
 
-- `AGENTS.md` (Commit & PR Guidelines)
-- [Testing Guidelines](../common/testing.md)
-- [Documentation Guidelines](../common/documentation.md)
+- `AGENTS.md` (Commit & PR Guidelines; Testing Strategy; 架构文档策略)

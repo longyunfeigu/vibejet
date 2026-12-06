@@ -140,22 +140,30 @@ def test_trailer_is_total_and_never_passes_a_failed_run() -> None:
                 assert stamp.startswith("Verified: none (") and first_failed in stamp
 
 
-# invariant [COUNTEREXAMPLE; uncertain]: a trailer other than `Verified: none (…)` means something
-# was run. (May be intended as "nothing needed checking"; the owner decides.)
+# invariant [TESTED]: a trailer other than `Verified: none (…)` means something was run.
 # For a change set classified `none` (docs, .agents/, .claude/, *.md) `verify.py run` executes zero
-# steps, an empty report counts as passed, and the trailer still reads `Verified: checks`.
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: a docs/.agents-only change runs 0 steps yet gets 'Verified: checks'",
-)
+# steps; the trailer then reads `Verified: none (…)` at every level, and the report says that
+# nothing ran instead of calling the empty run a pass.
 @PROPERTY
-@given(paths=st.lists(CHANGED_PATH, min_size=1, max_size=5))
-def test_trailer_claims_checks_only_when_a_step_ran(paths: list[str]) -> None:
-    assume(VERIFY.pick_level(paths) == "none")
+@given(
+    # every path needs no runtime check <=> the change set is classified `none`
+    paths=st.lists(
+        CHANGED_PATH.filter(lambda path: VERIFY.classify(path) == "none"), min_size=1, max_size=5
+    ),
+    level=st.sampled_from(VERIFY.LEVELS),
+)
+def test_trailer_claims_checks_only_when_a_step_ran(paths: list[str], level: str) -> None:
+    assert VERIFY.pick_level(paths) == "none"
     report = VERIFY.Report()  # what main() holds after running cheap_checks(paths) == []
     assert VERIFY.cheap_checks(paths) == []
-    assert VERIFY.trailer(report, VERIFY.pick_level(paths)).startswith("Verified: none")
+    assert VERIFY.trailer(report, VERIFY.pick_level(paths)).startswith("Verified: none (")
+    assert VERIFY.trailer(report, level).startswith("Verified: none (")
+    with tempfile.TemporaryDirectory() as raw:
+        stamp = VERIFY.write_report(Path(raw), report, "none", paths)
+        text = (Path(raw) / ".vj/verify/report.md").read_text(encoding="utf-8")
+    assert stamp == VERIFY.trailer(report, "none")
+    assert [line for line in text.split("\n") if line.strip()][-1].strip() == stamp
+    assert "结果：通过" not in text and f"结果：{VERIFY.NOTHING_RAN}" in text
 
 
 DETAIL = st.text(alphabet=st.sampled_from(list("ab 12|\n\t：，错误Error:/._-")), max_size=40)
@@ -164,8 +172,8 @@ DETAIL = st.text(alphabet=st.sampled_from(list("ab 12|\n\t：，错误Error:/._-
 # invariant [TESTED]: report.md stays machine-readable whatever a failing command printed — the last
 # non-blank line is exactly the trailer main() prints (AGENTS.md: "copy the last line of the verify
 # report"), and every step is one table row of four cells even when its detail holds pipes or line
-# breaks (cells counted with plan_lint's GFM-aware splitter). A backslash right before a pipe is
-# the counterexample below.
+# breaks (cells counted with plan_lint's GFM-aware splitter). A backslash right before a pipe has
+# its own test below.
 @PROPERTY
 @given(
     steps=st.lists(st.tuples(st.booleans(), DETAIL), max_size=6),
@@ -193,22 +201,16 @@ def test_report_ends_with_the_trailer_and_keeps_one_row_per_step(
         assert cells[1] == ("通过" if ok else "失败")
 
 
-# invariant [COUNTEREXAMPLE; latent, needs a failing command that prints `\|`]: the same row shape
-# for output that holds a backslash right before a
-# pipe (a regex alternation such as `grep 'a\|b'` echoed by a failing command). write_report escapes
-# the pipe but not the backslash, so `\|` becomes `\\|` — an escaped backslash followed by a live
-# cell separator — and the row gains a column.
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: a step detail containing `\\|` splits the report row into 5 cells",
-)
+# invariant [TESTED]: the same row shape for output that holds backslashes right before a pipe (a
+# regex alternation such as `grep 'a\|b'` echoed by a failing command), or at the very end of the
+# detail. write_report escapes the backslash before it escapes the pipe; escaping the pipe alone
+# turned `\|` into `\\|` — an escaped backslash followed by a live cell separator.
 @PROPERTY
-@given(before=DETAIL, backslashes=st.sampled_from([1, 3]), after=DETAIL)
+@given(before=DETAIL, backslashes=st.integers(1, 4), after=DETAIL)
 def test_report_row_keeps_four_cells_when_the_detail_holds_a_backslash_pipe(
     before: str, backslashes: int, after: str
 ) -> None:
-    detail = f"{before}{chr(92) * backslashes}|{after}"
+    detail = f"{before}{chr(92) * backslashes}|{after}{chr(92) * (backslashes - 1)}"
     report = VERIFY.Report()
     report.steps.append(VERIFY.Step("步骤 0", False, 1.0, detail))
     with tempfile.TemporaryDirectory() as raw:
@@ -250,24 +252,92 @@ def test_free_port_skips_ports_in_use_and_gives_up_after_100_draws() -> None:
                     assert draws == [busy] * 100
 
 
-# invariant [COUNTEREXAMPLE; latent, 1 draw in 20000]: the ports of one environment are distinct.
-# up() takes
-# `pg_port, be_port = free_port(), free_port()` before binding either, and free_port keeps no
-# memory, so when the random draw repeats (1 in 20000) Postgres and the backend get the same port.
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: two consecutive free_port() calls can return the same port (verify.py:348)",
-)
+@contextlib.contextmanager
+def _up_in_a_faked_world(root: Path, docker_run_failures: int = 0) -> Iterator[list[str]]:
+    """Everything up() reaches outside the script is replaced: commands are recorded and succeed
+    (the first `docker_run_failures` attempts to start Postgres report a port clash), services
+    "start" at once and nothing listens anywhere. free_port still probes real sockets."""
+    commands: list[str] = []
+    clashes = iter(range(docker_run_failures))
+
+    def fake_sh(cmd: str, *_args: object, **_kwargs: object) -> tuple[bool, str]:
+        commands.append(cmd)
+        if cmd.startswith("docker run") and next(clashes, None) is not None:
+            return False, "Bind for 127.0.0.1 failed: address already in use"
+        return True, ""
+
+    with contextlib.ExitStack() as stack:
+        for name, fake in {
+            "sh": fake_sh,
+            "shutil": SimpleNamespace(which=lambda _name: "/usr/bin/docker"),
+            "wait_until": lambda *_args: True,
+            "migrate": lambda *_args: (True, ""),
+            "spawn": lambda *_args: SimpleNamespace(pid=4242),
+        }.items():
+            stack.enter_context(mock.patch.object(VERIFY, name, fake))
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        VERIFY.state_dir(root)
+        yield commands
+
+
+# invariant [TESTED; adversarial draws, 0..2 Postgres port clashes]: the ports of one environment
+# are distinct. Nothing is bound when up() hands a port out, so the bind probe cannot see a port it
+# has just given away. The draws are scripted to be the worst case: every time up() asks for a
+# port, each port this environment already holds is drawn again first (most recent first) and only
+# then fresh ones. Postgres (also after a clash made up() pick a new port for it), the backend and
+# the frontend still end up on three different ports.
 @SLOW_PROPERTY
-@given(offset=st.integers(min_value=0, max_value=19999))
-def test_two_ports_of_one_environment_are_distinct(offset: int) -> None:
-    with mock.patch.object(VERIFY.secrets, "randbelow", lambda _n: offset):
-        try:
-            pg_port, be_port = VERIFY.free_port(), VERIFY.free_port()
-        except RuntimeError:  # the drawn port is really in use on this machine: nothing to compare
-            assume(False)
-    assert pg_port != be_port
+@given(offset=st.integers(min_value=0, max_value=19999), clashes=st.sampled_from([0, 1, 2]))
+def test_two_ports_of_one_environment_are_distinct(offset: int, clashes: int) -> None:
+    real_free_port = VERIFY.free_port
+    handed_out: list[int] = []
+
+    def adversarial_free_port(*args: object, **kwargs: object) -> int:
+        draws = itertools.chain(
+            reversed(list(handed_out)), (20000 + (offset + k) % 20000 for k in itertools.count())
+        )
+        with mock.patch.object(VERIFY.secrets, "randbelow", lambda _n: next(draws) - 20000):
+            handed_out.append(real_free_port(*args, **kwargs))
+        return handed_out[-1]
+
+    with (
+        tempfile.TemporaryDirectory() as raw,
+        _up_in_a_faked_world(Path(raw), clashes) as commands,
+        mock.patch.object(VERIFY, "free_port", adversarial_free_port),
+    ):
+        state = VERIFY.up(Path(raw), "ui", VERIFY.Report(), check_deps=False)
+    assert state is not None
+    runs = [cmd for cmd in commands if cmd.startswith("docker run")]
+    assert len(runs) == clashes + 1
+    pg_port = int(runs[-1].split("-p 127.0.0.1:")[1].split(":")[0])
+    be_port = int(state["backend_url"].rsplit(":", 1)[1])
+    fe_port = int(state["frontend_url"].rsplit(":", 1)[1])
+    assert len({pg_port, be_port, fe_port}) == 3
+    assert f"127.0.0.1:{pg_port}/" in state["backend_env"]["DATABASE__URL"]
+
+
+# invariant [TESTED; exhaustive for 0..100 draws that hit a port already handed out]: skipping the
+# ports in `taken` keeps free_port bounded. A draw that hits one of them is spent like a draw that
+# hits a busy port: after k such draws the next free port is returned on draw k + 1, and after 100
+# of them free_port gives up with RuntimeError instead of looping.
+def test_free_port_redraws_a_port_already_handed_out_within_the_same_100_draws() -> None:
+    taken = VERIFY.free_port()
+    free = next(port for port in iter(VERIFY.free_port, None) if port != taken)
+    for hits in range(101):
+        draws: list[int] = []
+
+        def scripted(_bound: int, hits: int = hits, draws: list[int] = draws) -> int:
+            draws.append(taken if len(draws) < hits else free)
+            return draws[-1] - 20000
+
+        with mock.patch.object(VERIFY.secrets, "randbelow", scripted):
+            if hits < 100:
+                assert VERIFY.free_port({taken}) == free
+                assert draws == [taken] * hits + [free]
+            else:
+                with pytest.raises(RuntimeError):
+                    VERIFY.free_port({taken})
+                assert draws == [taken] * 100
 
 
 class _FakeClock:
@@ -405,16 +475,21 @@ def test_down_kills_only_its_own_services_and_is_idempotent(
         assert calls == [] and killpg.call_count == 0
 
 
-# invariant [COUNTEREXAMPLE; latent, needs an `up` interrupted while Postgres boots]: `up` recovers
-# from whatever an earlier run left behind. A run killed
-# between "state saved" and "backend started" (Ctrl-C while Postgres boots) leaves a state file with
-# no pids; `all()` over no pids is true, so the next `up --level api` treats it as a reusable
-# environment and dies on state["backend_url"] instead of tearing it down and starting over.
-@pytest.mark.xfail(
-    strict=True,
-    raises=KeyError,
-    reason="counterexample: up() on the state of an interrupted up raises KeyError('backend_url')",
-)
+def _interrupted_state(logs: str) -> dict[str, Any]:
+    """Exactly what up() writes before it starts Postgres: no pid and no URL yet."""
+    return {
+        "container": "vj-verify-12345678",
+        "pids": {},
+        "level": "api",
+        "logs": logs,
+        "password": "p",
+    }
+
+
+# invariant [TESTED]: `up` recovers from whatever an earlier run left behind. A run killed between
+# "state saved" and "backend started" (Ctrl-C while Postgres boots) leaves a state file with no
+# pids. That is not a reusable environment (`all()` over no pids is true, which is how it used to
+# pass for one): the next `up` tears it down and starts over.
 def test_up_recovers_from_an_interrupted_up() -> None:
     calls: list[list[str]] = []
 
@@ -429,24 +504,58 @@ def test_up_recovers_from_an_interrupted_up() -> None:
             mock.patch.object(VERIFY, "shutil", SimpleNamespace(which=lambda _name: None))
         )
         stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-        interrupted = {
-            "container": "vj-verify-12345678",
-            "pids": {},
-            "level": "api",
-            "logs": raw,
-            "password": "p",
-        }
-        VERIFY.save_state(root, interrupted)  # exactly what up() writes before starting Postgres
+        VERIFY.save_state(root, _interrupted_state(raw))
         report = VERIFY.Report()
         assert VERIFY.up(root, "api", report) is None  # no docker here: must report that, not crash
         assert [step.ok for step in report.steps] == [False]
+        assert calls == [["docker", "rm", "-f", "vj-verify-12345678"]]  # the leftover is removed
+        assert VERIFY.load_state(root) is None
+
+
+# invariant [TESTED]: the same for the other two places that read the state file. `smoke` on the
+# state of an interrupted up says the environment is not up (exit code 2) instead of dying on
+# state["backend_url"]; and `run --keep`, when the environment fails before the backend exists
+# (here: Postgres does not start), still writes its report and removes the half-started
+# environment instead of dying on the "kept" message.
+def test_smoke_and_keep_treat_a_half_started_environment_as_not_started() -> None:
+    def fake_run(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    def fake_sh(cmd: str, *_args: object, **_kwargs: object) -> tuple[bool, str]:
+        if cmd.startswith("docker run"):
+            return False, "Cannot connect to the Docker daemon"
+        return True, ""
+
+    with tempfile.TemporaryDirectory() as raw, contextlib.ExitStack() as stack:
+        root = Path(raw)
+        for name, fake in {
+            "repo_root": lambda: root,
+            "subprocess": SimpleNamespace(run=fake_run),
+            "shutil": SimpleNamespace(which=lambda _name: "/usr/bin/docker"),
+            "sh": fake_sh,
+            "ensure_deps": lambda *_args: True,
+            "changed_paths": lambda *_args: ["backend/main.py"],
+        }.items():
+            stack.enter_context(mock.patch.object(VERIFY, name, fake))
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+
+        VERIFY.save_state(root, _interrupted_state(raw))
+        with mock.patch.object(sys, "argv", ["verify.py", "smoke"]):
+            assert VERIFY.main() == 2
+
+        with mock.patch.object(sys, "argv", ["verify.py", "run", "--keep"]):
+            assert VERIFY.main() == 1
+        report = (root / ".vj/verify/report.md").read_text(encoding="utf-8")
+        assert report.rstrip().endswith("Verified: none (verify 失败于：数据库)")
+        assert VERIFY.load_state(root) is None
 
 
 @contextlib.contextmanager
-def _local_server(body: bytes) -> Iterator[str]:
+def _local_server(body: bytes, status: int = 200) -> Iterator[str]:
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - name fixed by http.server
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -487,25 +596,36 @@ def test_envelope_data_is_total(body: object) -> None:
     assert data == (body["data"] if is_envelope else {})  # type: ignore[index]
 
 
-# invariant [COUNTEREXAMPLE; latent, needs a 2xx answer with a malformed body]: the same promise one
-# layer down — http() returns (status, body) for
-# whatever a server answers ("让步骤判失败而不是脚本崩"). A 200 whose body starts like JSON but is
-# not (truncated, or not UTF-8) escapes as JSONDecodeError / UnicodeDecodeError and kills the run
-# without a report. Uses a stdlib HTTP server on 127.0.0.1, not the app.
-@pytest.mark.xfail(
-    strict=True,
-    raises=ValueError,
-    reason="counterexample: http() raises on a 200 response with a malformed JSON or non-UTF-8 body",
-)
+# invariant [TESTED on six hand-picked bodies]: the same promise one layer down — http() returns
+# (status, body) for whatever a server answers ("让步骤判失败而不是脚本崩"). A 200 whose body
+# starts like JSON but is not (truncated, nested beyond what the parser takes) or is not UTF-8
+# comes back as text, and so does an error status with a body that is not UTF-8; none of them
+# escapes as JSONDecodeError / RecursionError / UnicodeDecodeError and kills the run without a
+# report. Uses a stdlib HTTP server on 127.0.0.1, not the app.
 @pytest.mark.parametrize(
-    "body",
-    [b'{"data": ', b"[1,", b"\xff\xfe\x00"],
-    ids=["truncated-object", "truncated-list", "not-utf8"],
+    ("status", "body"),
+    [
+        (200, b'{"data": '),
+        (200, b"[1,"),
+        (200, b"\xff\xfe\x00"),
+        (200, b'{"data": \xff}'),
+        (200, b"[" * 200_000 + b"]" * 200_000),
+        (502, b"\xff\xfe upstream said no"),
+    ],
+    ids=[
+        "truncated-object",
+        "truncated-list",
+        "not-utf8",
+        "json-with-a-bad-byte",
+        "nested-too-deep",
+        "error-status-not-utf8",
+    ],
 )
-def test_http_reports_a_malformed_body_instead_of_raising(body: bytes) -> None:
-    with _local_server(body) as url:
-        status, payload = VERIFY.http("GET", url)
-    assert status == 200
+def test_http_reports_a_malformed_body_instead_of_raising(status: int, body: bytes) -> None:
+    with _local_server(body, status) as url:
+        answered, payload = VERIFY.http("GET", url)
+    assert answered == status
+    assert isinstance(payload, str)
     assert VERIFY.envelope_data(payload) == {}
 
 
@@ -697,57 +817,56 @@ def test_plan_findings_do_not_depend_on_section_order(
     assert bool(original) == break_it
 
 
-# invariant [TESTED on the three one-line forms; COUNTEREXAMPLE; latent (no plan uses a block list
-# today) for the YAML block list]: an upstream
-# plan named in `after:` is always checked (L12), however the list is written. The YAML block-list
-# form parses to an empty list, so a missing or unfinished upstream plan is silently accepted.
+# invariant [TESTED on the three one-line forms and four spellings of the YAML block list]: an
+# upstream plan named in `after:` is always checked (L12), however the list is written — every
+# plan of the list, and the keys around a block list are still read as themselves.
 @pytest.mark.parametrize(
     "after",
     [
         "after: 2026-01-01-no-such-plan",
         "after: [2026-01-01-no-such-plan]",
         "after: 2026-01-01-no-such-plan, 2026-01-02-also-missing",
-        pytest.param(
-            "after:\n  - 2026-01-01-no-such-plan",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason="counterexample: a YAML block list under after: is read as no upstream plan, L12 never runs",
-            ),
-        ),
+        "after:\n  - 2026-01-01-no-such-plan",
+        "after:\n- 2026-01-01-no-such-plan\n- 2026-01-02-also-missing",
+        "after:  # 先做完这两份\n  - '2026-01-01-no-such-plan'\n\n  - 2026-01-02-also-missing.md  # 备注",
+        "after:\n  - 2026-01-02-also-missing\n  # 中间的注释\n  - 2026-01-01-no-such-plan",
     ],
 )
 def test_upstream_plans_are_checked_in_every_list_form(after: str) -> None:
     text = PLAN_FIXTURE.replace("status: ready", f"status: ready\n{after}")
-    assert any(e.startswith("[L12]") and "2026-01-01-no-such-plan" in e for e in lint_errors(text))
+    errors = lint_errors(text)
+    assert any(e.startswith("[L12]") and "2026-01-01-no-such-plan" in e for e in errors)
+    if "also-missing" in after:
+        assert any(e.startswith("[L12]") and "2026-01-02-also-missing" in e for e in errors)
+    assert all(e.startswith("[L12]") for e in errors)  # nothing else of the plan was misread
+    meta = PLAN_LINT.parse_plan(text).meta
+    assert meta == {**PLAN_LINT.parse_plan(PLAN_FIXTURE).meta, "after": meta["after"]}
 
 
-# invariant [TESTED for CRLF; COUNTEREXAMPLE; latent (no plan is saved with a BOM today) for a UTF-8
-# BOM]: how the file is saved does not change
-# the verdict. Read the way main() reads it (utf-8 text mode), CRLF line endings are transparent,
-# but a BOM hides the front matter and a valid plan fails with "frontmatter 缺 type: plan".
+# invariant [TESTED for CRLF, a UTF-8 BOM, and both]: how the file is saved does not change the
+# verdict. Read the way main() reads it (utf-8 text mode), CRLF line endings are transparent and a
+# leading BOM does not hide the front matter — for a valid plan and for one with a finding.
 @pytest.mark.parametrize(
     "encode",
     [
         pytest.param(lambda text: text.replace("\n", "\r\n").encode("utf-8"), id="crlf"),
+        pytest.param(lambda text: codecs.BOM_UTF8 + text.encode("utf-8"), id="utf8-bom"),
         pytest.param(
-            lambda text: codecs.BOM_UTF8 + text.encode("utf-8"),
-            id="utf8-bom",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason="counterexample: a plan saved with a UTF-8 BOM fails L1/L2 although its content is valid",
-            ),
+            lambda text: codecs.BOM_UTF8 + text.replace("\n", "\r\n").encode("utf-8"),
+            id="utf8-bom-crlf",
         ),
     ],
 )
 def test_plan_verdict_does_not_depend_on_how_the_file_was_saved(
     encode: Callable[[str], bytes],
 ) -> None:
+    broken = PLAN_FIXTURE.replace("status: ready", "status: nonsense")
     with tempfile.TemporaryDirectory() as raw:
         path = Path(raw) / "plan.md"
         path.write_bytes(encode(PLAN_FIXTURE))
         assert lint_errors(path.read_text(encoding="utf-8")) == lint_errors(PLAN_FIXTURE) == []
+        path.write_bytes(encode(broken))
+        assert lint_errors(path.read_text(encoding="utf-8")) == lint_errors(broken) != []
 
 
 # ══ workflow_doctor.py ════════════════════════════════════════════════════
@@ -830,15 +949,9 @@ def test_command_checks_give_one_expected_verdict_and_a_consistent_summary(
     assert exit_code == (1 if invalid else 0)
 
 
-# invariant [COUNTEREXAMPLE; latent, needs a mistyped command in a plan]: the same totality for
-# commands a plan author can mistype. The `cd`
-# part is split with shlex outside the try block: an unbalanced quote raises ValueError and an
-# empty directory raises IndexError, so the preflight dies with a traceback instead of CMD_PARSE.
-@pytest.mark.xfail(
-    strict=True,
-    raises=(ValueError, IndexError),
-    reason='counterexample: check_command crashes on `cd "dir && …` (ValueError) and `cd  && …` (IndexError)',
-)
+# invariant [TESTED on three hand-picked commands]: the same totality for commands a plan author
+# can mistype. An unbalanced quote or a missing directory in the `cd` part is reported as
+# CMD_PARSE, like an unparsable command after it, instead of ending the preflight with a traceback.
 @pytest.mark.parametrize(
     "command", ['cd "frontend && pnpm test', "cd 'backend && uv run pytest -q", "cd  && ls"]
 )
@@ -846,6 +959,7 @@ def test_command_check_reports_a_malformed_cd_instead_of_raising(command: str) -
     report = DOCTOR.Report()
     DOCTOR.check_command(command, repo=ROOT, reporters=set(), report=report)
     assert report.invalid_command_count == 1
+    assert [finding.code for finding in report.findings] == ["CMD_PARSE"]
 
 
 # ══ plan_case_trace.py ════════════════════════════════════════════════════
@@ -912,8 +1026,11 @@ VALUE_TAIL = st.text(alphabet=st.sampled_from(list("ab1 #:-.")), max_size=10)
 
 def _frontmatter_verdict(values: list[str]) -> tuple[int, dict[str, Any] | None]:
     """(validator exit code, what PyYAML reads — None when it raises loudly)."""
+    return _frontmatter_body_verdict("".join(f"k{i}: {value}\n" for i, value in enumerate(values)))
+
+
+def _frontmatter_body_verdict(body: str) -> tuple[int, dict[str, Any] | None]:
     yaml = pytest.importorskip("yaml")
-    body = "".join(f"k{i}: {value}\n" for i, value in enumerate(values))
     with tempfile.TemporaryDirectory() as raw:
         doc = Path(raw) / "doc.md"
         doc.write_text(f"---\n{body}---\n\n# Title\n", encoding="utf-8")
@@ -944,25 +1061,57 @@ def test_frontmatter_the_validator_passes_is_read_back_intact(values: list[str])
     assert parsed == {f"k{i}": value for i, value in enumerate(values)}
 
 
-# invariant [COUNTEREXAMPLE; latent, no docs/solutions file holds such a value today]: the same
-# promise for a value that starts with `#` (an issue reference
-# such as `title: #123 login fails`). Check 2 looks for whitespace-then-# inside the stripped value,
-# so the `#` right after the colon is missed: the validator prints OK and YAML reads the value as null.
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: `key: #123 …` passes the validator but YAML reads it as null (silent data loss)",
-)
+# invariant [TESTED]: the same promise for a value that starts with `#` (an issue reference such
+# as `title: #123 login fails`). YAML reads everything after the colon as a comment, so the value
+# is null whatever follows the `#`; the validator never says OK to it. (It used to look only for
+# whitespace-then-# inside the stripped value and missed the `#` right after the colon.)
 @PROPERTY
 @given(
     values=st.lists(
         st.builds(lambda tail: ("#" + tail).strip(), VALUE_TAIL), min_size=1, max_size=3
-    )
+    ),
+    intact=st.lists(st.sampled_from(["a", "b1", "a-b"]), max_size=2),
 )
-def test_frontmatter_value_starting_with_hash_is_not_silently_dropped(values: list[str]) -> None:
-    code, parsed = _frontmatter_verdict(values)
-    assume(code == 0 and parsed is not None)
-    assert parsed == {f"k{i}": value for i, value in enumerate(values)}
+def test_frontmatter_value_starting_with_hash_is_not_silently_dropped(
+    values: list[str], intact: list[str]
+) -> None:
+    code, parsed = _frontmatter_verdict([*intact, *values])
+    lost = {f"k{len(intact) + i}": None for i in range(len(values))}
+    assert parsed == {**{f"k{i}": value for i, value in enumerate(intact)}, **lost}
+    assert code == 1
+
+
+# invariant [TESTED on five hand-picked blocks]: the other side of that rule — a `#` after a key
+# whose value is the block underneath (a list or a nested mapping) is an ordinary comment. YAML
+# reads the block, nothing is lost, and the validator keeps saying OK.
+@pytest.mark.parametrize(
+    ("block", "value"),
+    [
+        ("  - a\n  - b\n", ["a", "b"]),
+        ("- a\n- b\n", ["a", "b"]),
+        ("-\n- b\n", [None, "b"]),
+        ("  owner: a\n", {"owner": "a"}),
+        ("\n  # one more comment\n\n  - a\n", ["a"]),
+    ],
+)
+def test_frontmatter_comment_after_a_key_whose_value_is_the_block_below_is_accepted(
+    block: str, value: object
+) -> None:
+    code, parsed = _frontmatter_body_verdict(f"k0:  # see below\n{block}k1: a\n")
+    assert parsed == {"k0": value, "k1": "a"}
+    assert code == 0
+
+
+# invariant [TESTED on one case]: the block-below exemption does not excuse a value that was
+# refused before it existed. `k0: #1 crash on login #urgent` above an indented line reads back as
+# that line (what was written after the colon is gone), and the validator still says no: a value
+# holding space-then-# is refused whether or not it starts with `#`.
+def test_frontmatter_hash_value_holding_a_second_hash_is_refused_even_above_a_block() -> None:
+    code, parsed = _frontmatter_body_verdict(
+        "k0: #1 crash on login #urgent\n  seen on staging\nk1: a\n"
+    )
+    assert parsed == {"k0": "seen on staging", "k1": "a"}
+    assert code == 1
 
 
 # ══ eval harness (vj_eval.py) ═════════════════════════════════════════════
@@ -1048,19 +1197,34 @@ def test_codex_tokens_count_each_token_once(turns: list[dict[str, int]], total: 
     assert VJ_EVAL.extract_tokens("codex", payload) == expected
 
 
-# invariant [COUNTEREXAMPLE; latent, needs a bare JSON scalar line in codex output]: runner output
-# never crashes the harness (the law behind bug 8125dd6).
-# The codex parser skips lines that are not JSON, but a line that is JSON and not an object — a bare
-# number, string, null or list printed by the agent's tools — reaches `event.get` and raises.
-@pytest.mark.xfail(
-    strict=True,
-    raises=AttributeError,
-    reason="counterexample: extract_final_message('codex', …) raises on an output line that is a JSON scalar or list",
+# invariant [TESTED on eleven hand-picked lines]: runner output never crashes the harness (the law
+# behind bug 8125dd6). The codex parser skips a line that is not an event, whatever it is instead:
+# JSON that is not an object (a bare number, string, null or list printed by the agent's tools),
+# JSON beyond the parser's limits, an object whose `item` / `turn` is not an object. The final
+# message and the token count of the real events around it are still found.
+@pytest.mark.parametrize(
+    "line",
+    [
+        "0",
+        "null",
+        '"done"',
+        "[1, 2]",
+        "true",
+        "9" * 5000,
+        "[" * 100_000 + "]" * 100_000,
+        '{"type": "item.completed", "item": null}',
+        '{"type": "item.completed", "item": "agent_message"}',
+        '{"type": "turn.completed", "turn": null}',
+        '{"type": "turn.completed", "turn": [1]}',
+    ],
+    ids=lambda line: line if len(line) < 60 else f"{line[:8]}…×{len(line)}",
 )
-@pytest.mark.parametrize("line", ["0", "null", '"done"', "[1, 2]", "true"])
 def test_codex_parser_skips_json_lines_that_are_not_events(line: str) -> None:
+    usage = json.dumps({"type": "turn.completed", "usage": {"input_tokens": 3, "output_tokens": 4}})
     event = json.dumps(
         {"type": "item.completed", "item": {"type": "agent_message", "text": "final answer"}}
     )
-    final, _payload = VJ_EVAL.extract_final_message("codex", f"{line}\n{event}\n")
-    assert final == "final answer"
+    for stdout in (f"{line}\n{usage}\n{event}\n", f"{usage}\n{event}\n{line}\n"):
+        final, payload = VJ_EVAL.extract_final_message("codex", stdout)
+        assert final == "final answer"
+        assert VJ_EVAL.extract_tokens("codex", payload) == 7

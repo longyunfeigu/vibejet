@@ -117,8 +117,9 @@ uploads/
 media/
 static/
 
-# Scripts (unless needed for container)
-scripts/
+# Scripts: only the one a container command runs (docker-compose grpc: scripts/gen_protos.sh)
+scripts/*
+!scripts/gen_protos.sh
 examples/
 
 # Do not send compiled translation binaries in build context

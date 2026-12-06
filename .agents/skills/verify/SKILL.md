@@ -27,7 +27,7 @@ python3 .agents/skills/verify/scripts/verify.py status | down
 
 | 改动                                    | 档位   | 做什么                                                                                |
 | --------------------------------------- | ------ | ------------------------------------------------------------------------------------- |
-| 只有文档、`.agents/`、`.claude/`、`.md` | `none` | 只跑便宜检查（没有就什么都不跑）                                                      |
+| 只有文档、`.agents/`、`.claude/`、`.md` | `none` | 只跑便宜检查；没有可跑的就什么都不跑，trailer 写 `none`                               |
 | 只有 `backend/`                         | `api`  | 后端检查 → 起库和后端 → 健康检查、注册、登录、带 token 读自己、读一个按归属过滤的列表 |
 | 碰了 `frontend/`、`AutoTest/` 或其他    | `ui`   | 再加前端检查 → 起前端 → AutoTest `@smoke` 场景 → 登录后首页截图                       |
 
@@ -49,8 +49,9 @@ python3 .agents/skills/verify/scripts/verify.py status | down
 ## 证据和 commit
 
 - 回复用户时贴报告里的步骤表（或至少结果和失败那一步），有截图就给 `.vj/verify/home.png` 的路径。
-- commit 时把报告最后一行的 trailer 带上：`Verified: smoke-ui` / `smoke-api` / `checks`；没跑或跑失败也要如实写
-  `Verified: none (原因)`，这样以后能查出哪些提交没验证过。
+- commit 时把报告最后一行的 trailer 带上。`Verified: smoke-ui` / `smoke-api` / `checks` 都表示真的跑过东西；
+  有步骤失败、或一步都没跑（只改了文档、`.agents/`，没有可跑的检查）时，报告写的就是 `Verified: none (原因)`。
+  没跑 verify 也要如实手写这一行，这样以后能查出哪些提交没验证过。
 - 没法跑（没有 docker、用户说不要起服务）时如实说"未运行验证"，不能拿单测结果顶替。
 
 ## 谁会调它

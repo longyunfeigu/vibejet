@@ -19,7 +19,8 @@ Checks (regex-based, no YAML parser dependency):
     1. File starts and ends frontmatter with `---` lines (matched as full
        lines, not substrings — `----` and `---extra` are rejected)
     2. No top-level scalar value contains ` #` unquoted (silent comment
-       truncation)
+       truncation) or starts with `#` with no block underneath (the whole
+       value is a comment: null)
     3. No top-level scalar value contains `: ` unquoted (mapping confusion)
 
 The script does NOT flag values starting with YAML reserved indicators
@@ -32,12 +33,14 @@ Pure-stdlib (no PyYAML or other third-party deps). Runs in <50ms typical.
 Designed to produce concrete, actionable error messages so the calling
 agent can fix and retry without ambiguity.
 """
+
 import os
 import re
 import sys
+from typing import NoReturn
 
 
-def usage_fail(msg: str) -> "NoReturn":
+def usage_fail(msg: str) -> NoReturn:
     sys.stderr.write(f"validate-frontmatter: {msg}\n")
     sys.exit(2)
 
@@ -61,8 +64,7 @@ def main(argv: list[str]) -> int:
     lines = text.split("\n")
     if not lines or lines[0].rstrip() != "---":
         sys.stderr.write(
-            f"FAIL: {doc_path}\n"
-            f"  file does not start with '---' frontmatter delimiter line\n"
+            f"FAIL: {doc_path}\n" f"  file does not start with '---' frontmatter delimiter line\n"
         )
         return 1
 
@@ -84,7 +86,8 @@ def main(argv: list[str]) -> int:
     # Checks 2 & 3: silent-corruption quoting risks on top-level scalar
     # fields. Scan line-by-line and only flag top-level mapping entries
     # (no leading whitespace) whose value isn't already quoted/structured.
-    for lineno, line in enumerate(fm_text.split("\n"), start=2):
+    fm_lines = fm_text.split("\n")
+    for lineno, line in enumerate(fm_lines, start=2):
         stripped = line.lstrip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -101,10 +104,30 @@ def main(argv: list[str]) -> int:
         if not val_stripped:
             continue
         # Already quoted or structured (block scalar, flow collection)
-        if val_stripped[0] in '"\'[{|>':
+        if val_stripped[0] in "\"'[{|>":
             continue
 
-        if re.search(r"\s#", val_stripped):
+        # A comment after an empty-valued key is fine when the value is the
+        # block underneath (indented lines or `- item`); otherwise nothing
+        # is left of the value.
+        below = next(
+            (
+                later
+                for later in fm_lines[lineno - 1 :]
+                if later.strip() and not later.lstrip().startswith("#")
+            ),
+            "",
+        )
+        block_below = below.startswith((" ", "\t", "- ")) or below.rstrip() == "-"
+        if val_stripped.startswith("#") and not block_below:
+            issues.append(
+                f"line {lineno}: '{key.strip()}' value starts with '#' — quote it. "
+                "YAML reads everything after the colon as a comment and the value "
+                "silently becomes null."
+            )
+        # Also for a value that starts with '#' above a block: `title: #1 crash #urgent`
+        # followed by an indented line reads back as that line, the title is gone.
+        elif re.search(r"\s#", val_stripped):
             issues.append(
                 f"line {lineno}: '{key.strip()}' value contains ' #' — quote it. "
                 "YAML treats space-then-# as a comment delimiter and silently "

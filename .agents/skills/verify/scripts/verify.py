@@ -31,6 +31,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -74,7 +75,8 @@ def cheap_checks(paths: list[str]) -> list[tuple[str, str, str]]:
     if "backend" in touched:
         checks += [
             ("后端依赖方向", "backend", "uv run --no-sync lint-imports"),
-            ("后端测试", "backend", "uv run --no-sync pytest -q -x -p no:cacheprovider"),
+            # -n auto：按核数并行跑（8 核本机实测：整套串行约 47 秒，并行约 16 秒；机器越忙串行越慢）
+            ("后端测试", "backend", "uv run --no-sync pytest -q -x -p no:cacheprovider -n auto"),
         ]
     if "frontend" in touched:
         checks += [
@@ -166,20 +168,25 @@ class Report:
         return all(s.ok for s in self.steps)
 
 
+NOTHING_RAN = "没有跑任何步骤"
+
+
 def write_report(root: Path, report: Report, level: str, paths: list[str]) -> str:
     stamp = trailer(report, level)
+    result = NOTHING_RAN if not report.steps else "通过" if report.ok else "失败"
     lines = [
         "# verify 报告",
         "",
         f"- 时间：{time.strftime('%Y-%m-%d %H:%M:%S')}",
         f"- 档位：{level}（改动文件 {len(paths)} 个）",
-        f"- 结果：{'通过' if report.ok else '失败'}",
+        f"- 结果：{result}",
         "",
         "| 步骤 | 结果 | 耗时 | 说明 |",
         "|------|------|------|------|",
     ]
     for s in report.steps:
-        detail = s.detail.replace("|", "\\|").replace("\n", " ")
+        # 先转义反斜杠再转义竖线：原文里的 `\|` 否则会变成 `\\|`（转义的反斜杠 + 一个真分隔符），多出一列
+        detail = s.detail.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
         lines.append(f"| {s.name} | {'通过' if s.ok else '失败'} | {s.seconds:.1f}s | {detail} |")
     lines += ["", "commit trailer：", "", f"    {stamp}", ""]
     (state_dir(root) / "report.md").write_text("\n".join(lines), encoding="utf-8")
@@ -187,6 +194,9 @@ def write_report(root: Path, report: Report, level: str, paths: list[str]) -> st
 
 
 def trailer(report: Report, level: str) -> str:
+    """none 以外的 trailer 都表示真的跑过东西：一步都没跑（纯文档 / 工具改动没有可跑的检查）也写 none。"""
+    if not report.steps:
+        return f"Verified: none ({NOTHING_RAN})"
     if not report.ok:
         failed = next(s.name for s in report.steps if not s.ok)
         return f"Verified: none (verify 失败于：{failed})"
@@ -198,11 +208,16 @@ def trailer(report: Report, level: str) -> str:
 # ── 小工具 ─────────────────────────────────────────────────────────────────
 
 
-def free_port() -> int:
+def free_port(taken: Collection[int] = ()) -> int:
     """在 20000-39999 里找空闲端口。不用系统分配（bind 0）：那会落在临时端口段，
-    释放后到服务真正绑定之前，常被本机的出站连接抢走（实测 docker 报 address already in use）。"""
+    释放后到服务真正绑定之前，常被本机的出站连接抢走（实测 docker 报 address already in use）。
+
+    taken：同一套环境里已经发出去的端口。拿到它们的服务可能还没绑上，bind 探不出来，
+    所以抽到就重抽，免得两个服务领到同一个端口。"""
     for _ in range(100):
         port = 20000 + secrets.randbelow(20000)
+        if port in taken:
+            continue
         with socket.socket() as s:
             try:
                 s.bind(("127.0.0.1", port))
@@ -241,10 +256,14 @@ def http(method: str, url: str, body: dict | None = None, token: str | None = No
         with urllib.request.urlopen(
             req, timeout=10
         ) as resp:  # nosec B310 - 只请求本脚本拼出的 http://127.0.0.1
-            raw = resp.read().decode()
-            return resp.status, (json.loads(raw) if raw.startswith(("{", "[")) else raw)
+            raw = resp.read().decode(errors="replace")
+            if raw.startswith(("{", "[")):
+                # 看着像 JSON 却解不出来（截断、编码坏了）：原文交回去，让步骤判失败而不是脚本崩
+                with contextlib.suppress(ValueError, RecursionError):
+                    return resp.status, json.loads(raw)
+            return resp.status, raw
     except urllib.error.HTTPError as e:
-        return e.code, e.read().decode()[:300]
+        return e.code, e.read().decode(errors="replace")[:300]
     except (urllib.error.URLError, OSError) as e:
         return 0, str(e)
 
@@ -330,6 +349,8 @@ def up(root: Path, level: str, report: Report, check_deps: bool = True) -> dict 
     state = load_state(root)
     if (
         state
+        # 没记下后端的状态文件是上次 up 起到一半被打断留下的（all() 对空 pids 恒真），不是能复用的环境
+        and "backend" in state["pids"]
         and all(alive(k, p) for k, p in state["pids"].items())
         and (level != "ui" or "frontend" in state["pids"])
     ):
@@ -345,7 +366,8 @@ def up(root: Path, level: str, report: Report, check_deps: bool = True) -> dict 
 
     sd = state_dir(root)
     name = container_name(root)
-    pg_port, be_port = free_port(), free_port()
+    pg_port = free_port()
+    be_port = free_port({pg_port})
     state = {
         "container": name,
         "pids": {},
@@ -367,7 +389,7 @@ def up(root: Path, level: str, report: Report, check_deps: bool = True) -> dict 
         if ok or "address already in use" not in out:
             break
         sh(f"docker rm -f {name}", root)
-        pg_port = free_port()
+        pg_port = free_port({be_port})
     # initdb 期间的临时服务只听 unix socket，所以走 TCP 探测才代表真正可连
     ready = ok and wait_until(
         lambda: sh(f"docker exec {name} pg_isready -h 127.0.0.1 -U {PG_USER}", root)[0],
@@ -425,7 +447,7 @@ def up(root: Path, level: str, report: Report, check_deps: bool = True) -> dict 
 
     # 4. 前端：API_PROXY_TARGET 只改 dev 代理目标；设 VITE_API_URL 会让浏览器直连后端撞 CORS
     if level == "ui":
-        fe_port = free_port()
+        fe_port = free_port({pg_port, be_port})
         t = time.monotonic()
         proc = spawn(
             ["pnpm", "exec", "vite", "--host", "127.0.0.1", "--port", str(fe_port), "--strictPort"],
@@ -630,7 +652,8 @@ def main() -> int:
 
     if args.cmd == "smoke":
         state = load_state(root)
-        if not state:
+        # 没有 backend_url 的状态文件是 up 起到一半留下的，同样算没起
+        if not state or "backend_url" not in state:
             print("verify: 环境没起，先跑 verify.py up", file=sys.stderr)
             return 2
         level = args.level or state["level"]
@@ -665,14 +688,14 @@ def main() -> int:
             if state:
                 smoke(root, state, level, report)
         finally:
-            if not args.keep:
-                down(root, quiet=True)
-            elif load_state(root):
-                s = load_state(root)
+            s = load_state(root) if args.keep else None
+            if s and "backend_url" in s:
                 print(
                     f"\nverify: 环境保留中 → 前端 {s.get('frontend_url', '-')}，后端 {s['backend_url']}；"
                     f"用完跑 verify.py down"
                 )
+            else:  # 不保留，或后端还没起来就失败了：不留半套环境
+                down(root, quiet=True)
 
     stamp = write_report(root, report, level, paths)
     print(f"\n报告：{(state_dir(root) / 'report.md').relative_to(root)}\n{stamp}")

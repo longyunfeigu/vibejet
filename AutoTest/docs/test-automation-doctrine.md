@@ -143,11 +143,12 @@ gate correctly:
   once an isolated environment exists. Never automate destructive production writes
   just to satisfy this doctrine.
 
-The **capability-e2e** framework (`modules/voice-agent/capability-e2e/`) is the
-existing proof that Environment-cost + oracle can be paid once: it synthesizes
-audio, drives the browser, and reads the agent's Docker logs for a deterministic
-verdict. New voice capabilities extend it with data-driven recipes — they do not
-start a new "leave it to a human" conversation.
+The source project's **capability-e2e** framework is the proof that
+Environment-cost + oracle can be paid once: it synthesizes audio, drives the
+browser, and reads the agent's Docker logs for a deterministic verdict. New voice
+capabilities there extend it with data-driven recipes — they do not start a new
+"leave it to a human" conversation. The same holds for whatever vibejet builds in
+its place.
 
 ---
 

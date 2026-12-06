@@ -267,7 +267,7 @@ silently change) unrelated dead code; run minimal verification (lint/test/build)
 | `Confidence:` | Certainty level about this approach | `high \| medium \| low` |
 | `Scope-risk:` | Blast radius of this change | `narrow \| moderate \| broad` |
 | `Not-tested:` | Edge cases not covered by tests | `Concurrent updates to same profile` |
-| `Verified:` | How the change was run before commit — copy the last line of the `verify` report; write `none (reason)` when it wasn't | `smoke-ui` \| `smoke-api` \| `checks` \| `none (no docker)` |
+| `Verified:` | How the change was run before commit — copy the last line of the `verify` report (it reads `none (reason)` when a step failed or no step ran); write `none (reason)` yourself when `verify` wasn't run | `smoke-ui` \| `smoke-api` \| `checks` \| `none (no docker)` |
 
 ### Interaction Guidelines
 

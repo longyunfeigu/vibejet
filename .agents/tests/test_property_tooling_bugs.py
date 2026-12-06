@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import ast
 import configparser
-import json
 import os
 import posixpath
 import re
@@ -26,7 +25,7 @@ from unittest import mock
 
 try:
     import pytest
-    from hypothesis import assume, given, settings
+    from hypothesis import given, settings
     from hypothesis import strategies as st
 except ImportError as exc:  # plain `python3 -m unittest` without the backend virtualenv
     raise unittest.SkipTest(f"property tests need pytest + hypothesis: {exc}") from exc
@@ -48,13 +47,6 @@ def lint_errors(text: str) -> list[str]:
 # ── vj_eval: output of a timed-out runner ─────────────────────────────────
 
 
-def _is_json_non_object(line: str) -> bool:
-    try:
-        return not isinstance(json.loads(line), dict)
-    except json.JSONDecodeError:
-        return False
-
-
 # bug 8125dd6: a timed-out agent run copied TimeoutExpired.stdout / .stderr straight into the
 # result; those are bytes even with text=True, so everything downstream that expects str broke.
 # Law: whatever a runner left on its pipes (nothing, text, or arbitrary bytes, valid UTF-8 or not),
@@ -72,9 +64,6 @@ def test_timeout_output_is_always_text(raw: bytes | str | None, runner: str) -> 
         assert text == raw
     else:
         assert text == raw.decode("utf-8", errors="replace")
-    # A codex output line that is a bare JSON scalar crashes the parser for an unrelated reason
-    # (counterexample recorded in test_property_tooling_invariants.py); keep that out of this law.
-    assume(runner != "codex" or not any(_is_json_non_object(line) for line in text.splitlines()))
     final, _payload = VJ_EVAL.extract_final_message(runner, text)
     assert isinstance(final, str)
 
@@ -474,21 +463,22 @@ def test_dockerignore_keeps_what_the_image_is_built_from_and_starts_with() -> No
         assert dropped == {}, f"{dockerfile.relative_to(ROOT)}: .dockerignore drops {dropped}"
 
 
-# invariant [COUNTEREXAMPLE; latent, the compose file bind-mounts ./backend over /app]: the same law
-# for the scripts a compose command runs — each is inside the image its service builds. The grpc
-# service starts with `bash scripts/gen_protos.sh && python grpc_main.py`, and backend/.dockerignore
-# keeps `scripts/` out of the image ("unless needed for container"), so that image only starts
-# while the development bind mount puts the host tree over it.
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: the grpc command runs scripts/gen_protos.sh, which .dockerignore keeps out of the image",
-)
+# invariant [TESTED; read from the compose file and the ignore file, no image is built]: the same
+# law for the scripts a compose command runs — each exists in the build context and is not filtered
+# out of it, so the image starts without the development bind mount that puts the host tree over
+# /app. The grpc service starts with `bash scripts/gen_protos.sh && python grpc_main.py`; the
+# ignore file keeps the rest of scripts/ out of the image.
 def test_every_script_a_compose_command_runs_is_in_the_image() -> None:
-    missing = []
+    checked, missing = [], []
     for name, context, dockerfile, service in compose_builds():
         rules = context_rules(context, dockerfile)
         for script in re.findall(r"[\w./-]+\.(?:sh|py)\b", command_text(service.get("command"))):
-            if excluded_from_context(rules, script):
+            checked.append(f"{name}: {script}")
+            if excluded_from_context(rules, script) or not (context / script).is_file():
                 missing.append(f"{name}: {script}")
+    assert "grpc: scripts/gen_protos.sh" in checked
     assert missing == []
+    backend = ROOT / "backend"
+    rules = context_rules(backend, backend / "Dockerfile")
+    others = [p.name for p in (backend / "scripts").iterdir() if p.name != "gen_protos.sh"]
+    assert others and all(excluded_from_context(rules, f"scripts/{name}") for name in others)

@@ -80,18 +80,6 @@ EXPECTED_ABSENT = {
     ".claude/rules/doc-maintenance.md",
 }
 
-# Counterexamples: references that point at nothing. Kept out of the exhaustive tests so those stay
-# exact, and asserted by the xfail tests below so a fix shows up as XPASS.
-KNOWN_DANGLING_PATHS = {
-    # AutoTest/docs/test-automation-doctrine.md: a framework of the repository AutoTest was copied from
-    "modules/voice-agent/capability-e2e",
-}
-KNOWN_BROKEN_LINKS = {
-    ("docs/reference/guides/delivery/README.md", "../common/testing.md"),
-    ("docs/reference/guides/delivery/README.md", "../common/documentation.md"),
-    ("docs/reference/guides/delivery/checklist-templates/README.md", "../ai-era-dev-workflow.md"),
-}
-
 
 def read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
@@ -383,6 +371,20 @@ def test_runtime_versions_agree_across_ci_docker_pre_commit_and_packages() -> No
     engines = json.loads(read(FRONTEND / "package.json"))["engines"]["node"]
     minimum = int(search(r"^>=(\d+)\.\d+\.\d+$", engines).group(1))
     assert len(node) == 1 and int(next(iter(node))) >= minimum, (node, engines)
+
+
+# invariant [PROVED-STATIC]: the Kafka broker of the integration tests has one configuration. The
+# environment CI gives its `kafka` service container is, key for key, the file the local
+# instructions hand to `docker run --env-file` (backend/tests/kafka-broker.env).
+def test_ci_kafka_broker_is_configured_like_the_local_one() -> None:
+    local = dict(
+        line.split("=", 1)
+        for line in read(BACKEND / "tests/kafka-broker.env").splitlines()
+        if line.strip() and not line.startswith("#")
+    )
+    service = ci()["jobs"]["kafka-integration"]["services"]["kafka"]
+    assert {key: str(value) for key, value in service["env"].items()} == local
+    assert "--env-file tests/kafka-broker.env" in read(BACKEND / "tests/test_kafka_integration.py")
 
 
 # ══ AutoTest scripts, docker-compose ══════════════════════════════════════
@@ -693,29 +695,34 @@ def relative_links() -> list[tuple[str, str, bool]]:
 
 # invariant [PROVED-EXHAUSTIVE]: every relative Markdown link and image in the agent instructions,
 # README, guides, contracts, AutoTest and skill documentation and the rest of docs/ (archive
-# excluded) resolves to an existing file or directory — apart from the three known broken links
-# asserted as a counterexample below. `@AGENTS.md` imports in the CLAUDE.md files resolve too.
+# excluded) resolves to an existing file or directory, without exception. `@AGENTS.md` imports in
+# the CLAUDE.md files resolve too.
 def test_relative_links_resolve() -> None:
     links = relative_links()
     assert len(links) >= 50, len(links)
     broken = {(document, target) for document, target, resolved in links if not resolved}
-    assert sorted(broken - KNOWN_BROKEN_LINKS) == []
+    assert sorted(broken) == []
     for claude in (ROOT / "CLAUDE.md", AUTOTEST / "CLAUDE.md"):
         imports = re.findall(r"^@(\S+)$", read(claude), flags=re.M)
         assert imports and all((claude.parent / name).is_file() for name in imports), claude
 
 
-# invariant [COUNTEREXAMPLE]: the same for docs/reference/guides/delivery — three links there point
-# at files that have never been in this repository (../common/testing.md, ../common/documentation.md,
-# ../ai-era-dev-workflow.md).
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: 3 relative links in docs/reference/guides/delivery/ point at files that do not exist",
-)
+# invariant [PROVED-EXHAUSTIVE]: the same for docs/reference/guides/delivery on its own (it was
+# imported from another repository with three links to files that have never been in this one:
+# ../common/testing.md, ../common/documentation.md, ../ai-era-dev-workflow.md). Both documents that
+# carried them still link to their neighbours, and every one of those links resolves.
 def test_delivery_guide_links_resolve() -> None:
-    broken = {(document, target) for document, target, resolved in relative_links() if not resolved}
-    assert sorted(broken & KNOWN_BROKEN_LINKS) == []
+    delivery = [
+        (document, target, resolved)
+        for document, target, resolved in relative_links()
+        if document.startswith("docs/reference/guides/delivery/")
+    ]
+    linking = {document for document, _target, _resolved in delivery}
+    assert {
+        "docs/reference/guides/delivery/README.md",
+        "docs/reference/guides/delivery/checklist-templates/README.md",
+    } <= linking
+    assert sorted((d, t) for d, t, resolved in delivery if not resolved) == []
 
 
 CODE_SPAN = re.compile(r"`([^`\n]+)`")
@@ -781,28 +788,26 @@ def unresolved_paths() -> tuple[int, dict[str, set[str]]]:
 
 # invariant [PROVED-EXHAUSTIVE]: every repository path written in inline code in the documents that
 # describe the current state (agent instructions, README, guides, contracts, AutoTest and skill
-# documentation) exists. Exceptions are exactly: install / build / run outputs, the EXPECTED_ABSENT
-# table (local files, product documents the skills generate, examples) and the dangling reference
-# asserted as a counterexample below. Deleting a file one of these documents still names fails here.
+# documentation) exists. Exceptions are exactly: install / build / run outputs and the
+# EXPECTED_ABSENT table (local files, product documents the skills generate, examples). Deleting a
+# file one of these documents still names fails here.
 def test_documented_repository_paths_exist() -> None:
     checked, unresolved = unresolved_paths()
     assert checked >= 300, checked
     unexpected = {
-        path: sorted(documents)
-        for path, documents in unresolved.items()
-        if must_exist(path) and path not in KNOWN_DANGLING_PATHS
+        path: sorted(documents) for path, documents in unresolved.items() if must_exist(path)
     }
     assert unexpected == {}
 
 
-# invariant [COUNTEREXAMPLE]: the same for AutoTest/docs/test-automation-doctrine.md, which presents
-# `modules/voice-agent/capability-e2e/` as "the existing proof" — a framework of the repository
-# AutoTest was copied from; nothing of that name exists here.
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: test-automation-doctrine.md cites modules/voice-agent/capability-e2e/, which does not exist",
-)
+# invariant [PROVED-EXHAUSTIVE]: the same for AutoTest/docs/test-automation-doctrine.md on its own.
+# It used to present `modules/voice-agent/capability-e2e/` as "the existing proof" — a framework of
+# the repository AutoTest was copied from. No path it names is missing here, and nothing under
+# AutoTest/ carries that name.
 def test_autotest_doctrine_cites_only_existing_frameworks() -> None:
+    doctrine = "AutoTest/docs/test-automation-doctrine.md"
+    assert (ROOT / doctrine).is_file()
     _checked, unresolved = unresolved_paths()
-    assert sorted(set(unresolved) & KNOWN_DANGLING_PATHS) == []
+    assert sorted(path for path, documents in unresolved.items() if doctrine in documents) == []
+    assert "capability-e2e" in read(ROOT / doctrine)  # still told, as the source project's history
+    assert not list((AUTOTEST / "modules").rglob("capability-e2e"))

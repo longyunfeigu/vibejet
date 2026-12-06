@@ -14,7 +14,7 @@ import json
 import re
 import shlex
 import shutil
-import subprocess
+import subprocess  # nosec B404 - 只用来跑本脚本里写死的命令
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -73,9 +73,7 @@ class Report:
             "commands": self.command_count,
             "invalid_commands": self.invalid_command_count,
             "invalid_command_rate": (
-                self.invalid_command_count / self.command_count
-                if self.command_count
-                else 0.0
+                self.invalid_command_count / self.command_count if self.command_count else 0.0
             ),
             "findings": [asdict(item) for item in self.findings],
         }
@@ -107,7 +105,7 @@ def find_repo_root(start: Path) -> Path:
 def run_capture(
     command: list[str], cwd: Path, timeout: int = 30
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    return subprocess.run(  # nosec B603 - 不经 shell；命令都是本脚本里写死的
         command,
         cwd=cwd,
         capture_output=True,
@@ -120,8 +118,10 @@ def command_context(command: str, repo: Path) -> tuple[Path, str]:
     match = re.match(r"^cd\s+([^&;]+?)\s*&&\s*(.+)$", command)
     if not match:
         return repo, command
-    raw_dir = shlex.split(match.group(1).strip())[0]
-    return (repo / raw_dir).resolve(), match.group(2).strip()
+    parts = shlex.split(match.group(1).strip())  # ValueError: unbalanced quote
+    if not parts:
+        raise ValueError("cd without a directory")
+    return (repo / parts[0]).resolve(), match.group(2).strip()
 
 
 def is_within(path: Path, root: Path) -> bool:
@@ -153,14 +153,16 @@ def check_command(
     reporters: set[str],
     report: Report,
 ) -> None:
-    cwd, inner = command_context(command, repo)
+    try:
+        cwd, inner = command_context(command, repo)
+    except ValueError as exc:
+        report.invalid("CMD_PARSE", f"cannot parse {command!r}: {exc}")
+        return
     if not is_within(cwd, repo):
         report.invalid("CMD_CWD", f"working directory escapes repository: {cwd}")
         return
     if not cwd.is_dir():
-        report.invalid(
-            "CMD_CWD", f"working directory does not exist: {cwd.relative_to(repo)}"
-        )
+        report.invalid("CMD_CWD", f"working directory does not exist: {cwd.relative_to(repo)}")
         return
 
     try:
@@ -199,7 +201,9 @@ def check_plan(path: Path, *, as_json: bool, for_execution: bool) -> int:
 
     lint = repo / ".agents/skills/_shared/scripts/plan_lint.py"
     if lint.is_file():
-        cmd = [sys.executable, str(lint), str(path)] + (["--for-execution"] if for_execution else [])
+        cmd = [sys.executable, str(lint), str(path)] + (
+            ["--for-execution"] if for_execution else []
+        )
         proc = run_capture(cmd, repo)
         if proc.returncode != 0:
             report.error("PLAN_LINT", proc.stdout.strip().replace("\n", " | ")[:800])
