@@ -2,10 +2,14 @@
 
 本地运行（单节点 KRaft broker）::
 
-    docker run -d --name vj-kafka-it -p 9092:9092 apache/kafka:3.9.1
-    cd backend && KAFKA_INTEGRATION_BOOTSTRAP=localhost:9092 \\
+    cd backend
+    docker run -d --name vj-kafka-it -p 9092:9092 \\
+        --env-file tests/kafka-broker.env apache/kafka:3.9.1
+    KAFKA_INTEGRATION_BOOTSTRAP=localhost:9092 \\
         uv run pytest tests/test_kafka_integration.py -v
     docker rm -f vj-kafka-it
+
+broker 的配置在 tests/kafka-broker.env（CI 用的是同一份），为什么要它见那个文件里的注释。
 
 每个测试用独立的 topic 前缀和 consumer group，可重复运行、互不干扰。
 消费循环由 handler 里调用 consumer.stop() 结束（只置位），或从测试线程调用 stop()。

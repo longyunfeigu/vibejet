@@ -1,6 +1,8 @@
 # backend/tests — 后端测试
 
 pytest + pytest-asyncio；从 `backend/` 目录运行：`uv run pytest tests/ -v`。
+跑整套加 `-n auto` 按核数并行（CI 和 `verify` 用的就是它）；只跑一两个文件不用加，起 worker 比省下的时间多。
+用例之间不共享状态，所以并行只改变耗时；新写的用例要保持这一点——不占固定端口、不写共用路径、不靠先后顺序。
 `conftest.py` 在采集前兜底设置必需环境变量（SECRET_KEY 等）。
 仓储类测试统一用 `conftest.py` 的内存 SQLite fixture（`sqlite_session` / `sqlite_engine`，aiosqlite + StaticPool，退出即 dispose）；服务类测试用 fake UoW/端口，不触网。
 
@@ -27,7 +29,7 @@ pytest + pytest-asyncio；从 `backend/` 目录运行：`uv run pytest tests/ -v
 | `test_kafka_driver_config.py`                                                          | Kafka 单驱动配置链路：默认 aiokafka；`KAFKA__DRIVER=confluent` 启动即失败并提示迁移；builder/factory 只产出 aiokafka 客户端                                                                                                                                                           |
 | `test_aiokafka_publisher.py`                                                           | `AiokafkaPublisher` 单测：参数映射到真实 aiokafka（`max_batch_size`、幂等要求 acks=all）、zstd 编解码可用、`publish_many` 先全部发送再统一等待                                                                                                                                        |
 | `test_aiokafka_offsets.py`                                                             | 位点批量提交（`OffsetTracker`）：按条数/间隔触发、收回分区时剔除、提交失败保留待下批重试                                                                                                                                                                                              |
-| `test_kafka_integration.py`                                                            | aiokafka 真实 broker 集成测试（设 `KAFKA_INTEGRATION_BOOTSTRAP` 才跑，否则 skip；CI 的 kafka-integration job 起 apache/kafka:3.9.1）：发布消费、延迟重投只暂停所在分区、DLQ、转投被 broker 拒收时不越过该记录并退避重试、收回分区时冲刷位点、事务性重投、批量提交重启不丢、跨线程停止 |
+| `test_kafka_integration.py`                                                            | aiokafka 真实 broker 集成测试（设 `KAFKA_INTEGRATION_BOOTSTRAP` 才跑，否则 skip；CI 的 kafka-integration job 起 apache/kafka:3.9.1，broker 配置在 `kafka-broker.env`）：发布消费、延迟重投只暂停所在分区、DLQ、转投被 broker 拒收时不越过该记录并退避重试、收回分区时冲刷位点、事务性重投、批量提交重启不丢、跨线程停止 |
 | `test_s3_provider_upload.py`                                                           | `S3Provider.upload` 的特征测试：假 boto3 客户端下的上传参数（ACL/元数据/类型）、ETag 与本地 MD5 回退、SDK 错误映射                                                                                                                                                                    |
 | `test_storage_middleware_upload.py`                                                    | `MiddlewareStorage.upload` 的特征测试：before/after/on_error 钩子的顺序、失败时逐个通知、异常原样抛出                                                                                                                                                                                 |
 | `test_redis_client_lock.py`                                                            | `RedisClient.lock` 的特征测试：获取/超时/自动续期/释放失败，用假的异步 redis 锁                                                                                                                                                                                                       |

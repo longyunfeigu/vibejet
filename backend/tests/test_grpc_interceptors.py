@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Iterator
 
@@ -469,6 +470,19 @@ async def _servicer(request: bytes, context: Any) -> bytes:
     raise RuntimeError("boom")
 
 
+async def _server_finished_logging(logs: list[dict[str, Any]]) -> None:
+    """等服务端把这次调用的收尾日志写完，再取日志快照。
+
+    客户端拿到响应时，服务端协程的 finally（记 grpc_request_done）可能还没轮到执行；
+    CPU 紧张时立刻取快照会少最后一条（高负载下 48 次里复现 2 次）。
+    等不到就不等了：少的那条由后面的断言报出来。10 秒只是"肯定出问题了"的上限，正常是毫秒级。
+    """
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(10):
+            while not any(entry["event"] == "grpc_request_done" for entry in logs):
+                await asyncio.sleep(0.001)
+
+
 async def test_real_server_interceptor_chain(logs: list[dict[str, Any]]) -> None:
     server = grpc.aio.server(
         interceptors=(RequestIdInterceptor(), LoggingInterceptor(), ExceptionMappingInterceptor())
@@ -491,19 +505,19 @@ async def test_real_server_interceptor_chain(logs: list[dict[str, Any]]) -> None
                 try:
                     pending = rpc(request, metadata=(("x-request-id", "rid-e2e"),))
                     response = await pending
-                    results[request] = (
+                    status, body, trailers = (
                         Status.OK,
                         response,
                         tuple(await pending.trailing_metadata()),
-                        list(logs),
                     )
                 except grpc.aio.AioRpcError as err:
-                    results[request] = (
+                    status, body, trailers = (
                         err.code(),
                         err.details(),
                         tuple(err.trailing_metadata()),
-                        list(logs),
                     )
+                await _server_finished_logging(logs)
+                results[request] = (status, body, trailers, list(logs))
     finally:
         await server.stop(None)
 

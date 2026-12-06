@@ -102,8 +102,9 @@ jobs:
 
       # SECRET_KEY 由 tests/conftest.py 的 setdefault 兜底（该值能通过弱值/长度校验）；
       # 此处不要显式传 test-secret-key 之类的弱值——会被 Settings 校验拒绝导致收集失败
+      # -n auto：按 runner 的核数并行（pytest-xdist）。用例之间不共享状态，并行只改变耗时
       - name: Test
-        run: uv run pytest
+        run: uv run pytest -n auto
 
   frontend-checks:
     runs-on: ubuntu-latest
@@ -216,6 +217,20 @@ jobs:
     services:
       kafka:
         image: apache/kafka:3.9.1
+        # 与 backend/tests/kafka-broker.env 逐项一致（为什么需要这些见那个文件的注释）
+        env:
+          KAFKA_NODE_ID: "1"
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
         ports:
           - 9092:9092
         options: >-
