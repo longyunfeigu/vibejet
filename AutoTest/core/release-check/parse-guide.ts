@@ -55,7 +55,10 @@ function splitSections(body: string): Pick<ParsedGuide, 'sections' | 'unknownHea
     const content = newline === -1 ? '' : chunk.slice(newline + 1).trim();
     const id = HEADING_LOOKUP.get(heading.toLowerCase());
     if (id) {
-      sections.set(id, content);
+      // A guide may carry the same section twice (the heading repeated, or once per language).
+      // Keep the text of every occurrence, in document order, so no part of it escapes the rules.
+      const earlier = sections.get(id);
+      sections.set(id, earlier && content ? `${earlier}\n\n${content}` : earlier || content);
     } else {
       unknownHeadings.push(heading);
     }

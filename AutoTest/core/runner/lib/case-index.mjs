@@ -60,18 +60,22 @@ function walk(dir, predicate, acc = []) {
   return acc;
 }
 
+// Whether Playwright runs this feature file. Mirrors the feature glob in config/playwright.config.ts,
+// `!(*cn|*pending).feature`: a file is skipped when its name, minus `.feature`, ends in "cn" or
+// "pending" — the documented *.cn.feature / *.pending.feature, and also a name that merely ends that
+// way (spending.feature). The config decides what runs; this only repeats it.
+function isExecutableFeature(filePath) {
+  return filePath.endsWith('.feature') && !/(?:cn|pending)\.feature$/.test(filePath);
+}
+
 export function collectAutomatedIds(modulesDir) {
   const ids = new Set();
   if (!fs.existsSync(modulesDir)) return ids;
-  // Mirror playwright.config.ts: *.cn.feature and *.pending.feature are never run, so they don't count.
-  const featureFiles = walk(
-    modulesDir,
-    (p) => p.endsWith('.feature') && !p.endsWith('.cn.feature') && !p.endsWith('.pending.feature'),
-  );
-  for (const f of featureFiles) {
-    const txt = fs.readFileSync(f, 'utf8');
-    let m;
-    while ((m = CASE_ID_TAG_RE.exec(txt)) !== null) ids.add(m[1]);
+  // A file Playwright never runs contributes nothing, and neither does a commented-out scenario:
+  // Gherkin comments are whole lines starting with `#`.
+  for (const f of walk(modulesDir, isExecutableFeature)) {
+    const live = fs.readFileSync(f, 'utf8').split('\n').filter((line) => !line.trimStart().startsWith('#')).join('\n');
+    for (const m of live.matchAll(CASE_ID_TAG_RE)) ids.add(m[1]);
   }
   return ids;
 }

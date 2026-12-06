@@ -181,7 +181,7 @@ npm run coverage             # 自动化覆盖率；coverage:check 低于 80% �
 | `Test timeout 60000ms` | 长耗时场景未设超时 | feature 场景加 `@slow` 标签 |
 | 测试数据含非 ASCII | e2e- 前缀资源命名含中文 | 统一使用 `e2e-{ascii-slug}` 格式 |
 | global-setup 报「自动登录失败」 | 测试账号存在但密码与 environments.json 不一致 | 修正 environments.json 的密码；账号不存在时 global-setup 会自动注册 |
-| 页面/接口显示 `auth.password.invalid` 这类 key | 后端翻译目录没编译 | `cd backend && uv run pybabel compile -d locales/` 后重启后端 |
+| 页面/接口显示 `auth.password.invalid` 这类 key | 后端的 `.mo` 是旧的，缺这个 key（从没编译过不会这样：那时直接读 `.po`） | `cd backend && uv run pybabel compile -d locales/` 后重启后端 |
 | `429 Too Many Requests` | 登录/注册接口按 IP 每分钟限流（`RATE_LIMIT_PER_MINUTE`，默认 60） | 复用 storageState，不要在循环里反复登录 |
 
 ---

@@ -82,5 +82,5 @@ timeout 默认值来自 `core/helpers/constants.ts` 的 `TIMEOUTS`，不要硬�
 
 ### lint 检查
 
-`npm run lint:bdd` 的 **Stability rules** 检测 `steps/*.steps.ts` 里的 `waitForTimeout`。  
+`npm run lint:bdd` 的 **Stability rules** 检测每个 `steps/` 目录下所有 `.ts`（任意层级，含 `modules/common/steps/`）里的 `waitForTimeout`。  
 `pages/*.ts` 靠人工 review + 渐进迁移（新写禁止，触碰旧代码顺手改）。

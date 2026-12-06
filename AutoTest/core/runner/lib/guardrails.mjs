@@ -19,7 +19,8 @@ export function countControlledWaits(content) {
   for (const line of content.split('\n')) {
     const t = line.trim();
     if (t.startsWith('//') || t.startsWith('*')) continue;
-    if (/(?<![.\w])(controlledWait|workaroundSleep)\s*\(/.test(line)) n++;
+    // Every call on the line counts: the ratchet is a budget of call sites, not of lines.
+    n += (line.match(/(?<![.\w])(controlledWait|workaroundSleep)\s*\(/g) ?? []).length;
   }
   return n;
 }

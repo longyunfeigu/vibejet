@@ -20,14 +20,15 @@ import { classify, EXEC_TYPE, EXEC_TYPE_CN } from './lib/classify-rules.mjs';
  * Replace ONLY the value at field index `fieldIdx` in a raw CSV record string,
  * preserving all other characters (quoting, spacing) exactly as they appear.
  * The new value is unquoted simple ASCII, so no quoting is needed.
- * Returns the patched record string.
+ * Returns the patched record string; a record that has no field `fieldIdx` (a truncated or
+ * column-shifted row) is returned unchanged.
  */
 export function replaceFieldInRecord(rec, fieldIdx, newValue) {
   // Walk the raw string to find the byte-range of the target field.
   let field = 0;
   let i = 0;
-  let fieldStart = 0;
-  let fieldEnd = 0;
+  let fieldStart = -1;
+  let fieldEnd = -1;
   while (i <= rec.length) {
     // At start of each field, skip opening quote if present.
     let inQ = false;
@@ -51,6 +52,7 @@ export function replaceFieldInRecord(rec, fieldIdx, newValue) {
     if (i < rec.length) i++; // skip the comma
     else break;
   }
+  if (fieldStart < 0) return rec;
   return rec.slice(0, fieldStart) + newValue + rec.slice(fieldEnd);
 }
 
@@ -90,7 +92,12 @@ export function patchCsv(file, codeById, write) {
     const id = (cols[idIdx] || '').trim();
     const code = codeById.has(id) ? codeById.get(id) : undefined;
     const targetExec = code !== undefined ? (isCn ? EXEC_TYPE_CN[code] : EXEC_TYPE[code]) : undefined;
-    if (id && targetExec !== undefined && cols[execIdx] !== targetExec) {
+    if (id && targetExec !== undefined && execIdx >= cols.length) {
+      // A truncated / column-shifted row has no Execution Type cell to patch. Say so and leave the
+      // row alone (lint:bdd Check G reports its column count) rather than write the value elsewhere.
+      console.warn(`[classify-cases] ${file}: ${id} has ${cols.length} columns and no Execution Type cell — left unchanged`);
+      out.push(rec);
+    } else if (id && targetExec !== undefined && cols[execIdx] !== targetExec) {
       // Patch only the Execution Type field in-place; preserve all other quoting exactly.
       out.push(replaceFieldInRecord(rec, execIdx, targetExec));
       changed++;

@@ -17,7 +17,7 @@ AUTH-LGN-004,2026-11-09-feature-import-voice-agent-delivery,auth,登录,空表�
 2. 打开 /login
 3. 不填任何内容直接点「登录」","1. 显示「请输入用户名或邮箱」和「请输入密码」
 2. 仍在 /login",无,@AUTH-LGN-004 @negative,edy,
-AUTH-LGN-005,2026-11-09-feature-import-voice-agent-delivery,auth,登录,退出后回到登录页，首页需要重新登录,回归,P1,自动化测试,已登录,无,"1. 打开首页
+AUTH-LGN-005,2026-11-09-feature-import-voice-agent-delivery,auth,登录,退出后回到登录页，首页需要重新登录,冒烟,P1,自动化测试,已登录,无,"1. 打开首页
 2. 点顶栏「退出」
 3. 再次打开首页","1. 点「退出」后到 /login
 2. 再次打开首页仍被带到 /login",无,@AUTH-LGN-005 @smoke,edy,

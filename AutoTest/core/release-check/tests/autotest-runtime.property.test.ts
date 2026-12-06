@@ -7,7 +7,7 @@
 // PROVED-EXHAUSTIVE means the domain is read from the code and complete; a range chosen by hand is
 // TESTED with the bound in the bracket. Counterexamples assert the invariant and are registered
 // with counterexample(): a strict expected failure (see tests/runner/counterexample.mjs); their bracket may add
-// `latent, <why>`. Nothing here starts a browser or the app.
+// `latent, <why>`. None is open in this file. Nothing here starts a browser or the app.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'fs';
@@ -19,7 +19,6 @@ import type { Page, Response } from '@playwright/test';
 import { createCleanupRegistry } from '../../api/registry';
 import { TIMEOUTS } from '../../helpers/constants';
 import { controlledWait, gotoWithRetry, withResponse, workaroundSleep } from '../../helpers/wait-utils';
-import { counterexample } from '../../../tests/runner/counterexample.mjs';
 
 const RUNS = { seed: 20261205, numRuns: 150 };
 const AUTOTEST = path.resolve(__dirname, '../../..');
@@ -180,14 +179,14 @@ test('withResponse: listener is armed before the action and its response is retu
   }), RUNS);
 });
 
-// invariant [COUNTEREXAMPLE; latent, withResponse has no caller today]: a failing action leaves
-// nothing behind. withResponse awaits the action before it awaits the armed listener, so when the
-// action throws (the click fails) the listener's promise is abandoned with no rejection handler;
-// when it later rejects — on its timeout or when the page closes — that rejection is unhandled and
-// surfaces as a second error away from the failing step.
+// invariant [TESTED]: a failing action leaves nothing behind. withResponse awaits the action before
+// it awaits the armed listener, so when the action throws (the click fails) nobody awaits the
+// listener any more; it carries a rejection handler from the moment it is armed, so its later
+// rejection — on its timeout or when the page closes — does not surface as an unhandled rejection
+// away from the failing step.
 // The listener here never settles and the test only observes whether a rejection handler was
-// attached to it: a real unhandled rejection would be charged to this test by node:test itself.
-counterexample('withResponse: a failing action does not leave the armed listener without a rejection handler', 'when the action throws, the armed waitForResponse promise is abandoned and its later rejection is unhandled', async () => {
+// attached to it; the next test lets it reject for real.
+test('withResponse: a failing action does not leave the armed listener without a rejection handler', async () => {
   const listener = new Promise<Response>(() => {});
   let rejectionHandlers = 0;
   const attach = listener.then.bind(listener);
@@ -198,6 +197,27 @@ counterexample('withResponse: a failing action does not leave the armed listener
   const page = { waitForResponse: () => listener } as unknown as Page;
   await assert.rejects(withResponse(async () => { throw new Error('locator.click: Timeout 30000ms exceeded'); }, '/api/v1/files', page), /locator\.click/);
   assert.ok(rejectionHandlers > 0, 'the armed waitForResponse promise was left without a rejection handler');
+});
+
+// invariant [TESTED; both outcomes of the action]: handling the abandoned listener's rejection hides
+// no real failure. When the action succeeds and the listener rejects (its timeout, the page closing),
+// withResponse rejects with the listener's own error; when the action fails, the action's error is
+// the one reported and the listener's later rejection goes nowhere (an unhandled rejection would be
+// charged to this test by node:test).
+test('withResponse: the listener rejection reaches the caller iff the action succeeded', async () => {
+  const listenerTimeout = new Error('page.waitForResponse: Timeout 10000ms exceeded');
+  const clickFailed = new Error('locator.click: Timeout 30000ms exceeded');
+  for (const actionFails of [false, true]) {
+    let rejectListener: (error: Error) => void = () => {};
+    const page = { waitForResponse: () => new Promise<Response>((_, reject) => { rejectListener = reject; }) } as unknown as Page;
+    const settled = withResponse(async () => { if (actionFails) throw clickFailed; }, '/api/v1/files', page)
+      .then(() => null, (error: unknown) => error);
+    await Promise.resolve();
+    rejectListener(listenerTimeout);
+    assert.equal(await settled, actionFails ? clickFailed : listenerTimeout);
+    // Give an unhandled rejection the chance to be reported while this test is still running.
+    await new Promise(resolve => setImmediate(resolve));
+  }
 });
 
 // ── cleanup registry ─────────────────────────────────────────────────────
@@ -391,12 +411,11 @@ test('feature glob and coverage agree on which feature files are executable (ord
   }), { ...RUNS, numRuns: 30 });
 });
 
-// invariant [COUNTEREXAMPLE; latent, no feature file is named this way today]: the same agreement
-// for every file name. The glob `!(*cn|*pending).feature`
+// invariant [TESTED]: the same agreement for every file name. The glob `!(*cn|*pending).feature`
 // excludes any base name that merely ends in "cn" or "pending" (spending.feature, pending.feature,
-// vcn.feature), while coverage (and lint-bdd) only exclude the `.cn.feature` / `.pending.feature`
-// suffixes — such a file is counted as automated and linted, but bddgen never generates a test for it.
-counterexample('feature glob and coverage agree on which feature files are executable (any name)', 'spending.feature / pending.feature / vcn.feature are never run by Playwright but count as automated', async () => {
+// vcn.feature), not only the `.cn.feature` / `.pending.feature` suffixes; coverage repeats the glob's
+// rule (case-index.mjs), so a file bddgen never generates a test for is not counted as automated.
+test('feature glob and coverage agree on which feature files are executable (any name)', async () => {
   const base = fc.oneof(plainWord, plainWord.map(word => `${word}pending`), plainWord.map(word => `${word}cn`), fc.constantFrom('pending', 'cn', 'spending'));
   await fc.assert(fc.asyncProperty(fc.array(featureFile(base), { minLength: 1, maxLength: 6 }), async files => {
     const { run, counted } = await runVersusCounted(files);

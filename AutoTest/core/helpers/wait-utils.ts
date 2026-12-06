@@ -201,6 +201,10 @@ export async function withResponse(
 ): Promise<Response> {
   // Arm the listener BEFORE the action to guarantee no response is missed.
   const responsePromise = page.waitForResponse(urlOrPredicate, { timeout });
+  // If the action throws, nobody awaits the listener any more; when it later rejects (its timeout,
+  // or the page closing) that must not surface as an unhandled rejection away from the failing step.
+  // The caller still gets the listener's own rejection below when the action succeeds.
+  responsePromise.catch(() => undefined);
   await action();
   return responsePromise;
 }

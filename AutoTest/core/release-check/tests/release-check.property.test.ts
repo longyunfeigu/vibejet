@@ -5,6 +5,7 @@
 // domain is read from the code and complete; a range chosen by hand is TESTED with the bound in the
 // bracket. Counterexamples assert the invariant and are registered with counterexample(): a strict
 // expected failure (see tests/runner/counterexample.mjs); their bracket may add `latent, <why>`.
+// None is open in this file.
 // fast-check runs with a fixed seed, so every run explores the same guides.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,7 +24,6 @@ import {
   SectionId,
 } from '../schema';
 import { loadToolRegistry } from '../tool-registry';
-import { counterexample } from '../../../tests/runner/counterexample.mjs';
 
 const RUNS = { seed: 20261205, numRuns: 150 };
 const HERE = __dirname;
@@ -182,17 +182,21 @@ test('parseGuide: every section is kept once, under its id; BOM and CRLF are tra
   }), RUNS);
 });
 
-// invariant [COUNTEREXAMPLE; latent, no guide repeats a section today]: no text of a judged section
-// escapes the lint. When a guide carries the
-// same section twice (the same heading repeated, or the Chinese and the English heading), the parser
-// keeps only the last one and the earlier text is checked by no section rule, without a warning.
-counterexample('lint sees every "How to verify" section of a guide', 'a duplicated section heading silently drops the earlier section from all section rules', () => {
+// invariant [TESTED]: no text of a judged section escapes the lint. When a guide carries the same
+// section twice (the same heading repeated, or the Chinese and the English heading), the parser keeps
+// the text of every occurrence under the section's id, in document order, so the section rules check
+// the earlier text as well.
+test('lint sees every "How to verify" section of a guide', () => {
   const [first, ...rest] = SECTION_HEADINGS.verify;
   for (const heading of [first, ...rest]) {
     const sections = sectionsOf(FEATURE);
     const at = sections.findIndex(s => SECTION_HEADINGS.verify.includes(s.heading));
-    sections.splice(at, 0, { heading, content: '- 功能正常，符合预期\n- 没标级别的检查项' });
-    const issues = lint(renderGuide(frontmatterOf(FEATURE), sections));
+    const later = sections[at];
+    const earlier = { heading, content: '- 功能正常，符合预期\n- 没标级别的检查项' };
+    sections.splice(at, 0, earlier);
+    const text = renderGuide(frontmatterOf(FEATURE), sections);
+    assert.equal(parseGuide(text).sections.get('verify'), `${earlier.content}\n\n${later.content.trim()}`);
+    const issues = lint(text);
     assert.ok(errorsOf(issues, 'vague-phrase').length > 0, `vague phrase under an earlier "## ${heading}" not reported`);
   }
 });
@@ -232,17 +236,18 @@ test('lintGuide: total, well-formed, and exact about required sections', () => {
   }), RUNS);
 });
 
-// invariant [COUNTEREXAMPLE; latent, no guide has such a type today]: lintGuide is total for every
-// `type` an author can type. A value that
-// names an Object.prototype member makes REQUIRED_SECTIONS[type] truthy but not a list, and the
-// sections rule throws; the CLI then reports "读取失败" and loses every other finding of that guide.
-counterexample('lintGuide survives a `type` that names an Object.prototype member', 'type: constructor (toString, __proto__, …) throws "required.filter is not a function"', () => {
+// invariant [TESTED; exhaustive for every own property name of Object.prototype]: lintGuide is total
+// for every `type` an author can type. A value that names an Object.prototype member (constructor,
+// toString, __proto__, …) is not a guide type: the sections rule looks up required sections only for
+// a declared type, so the guide gets the ordinary "字段 type" error and keeps its other findings.
+test('lintGuide survives a `type` that names an Object.prototype member', () => {
   for (const key of PROTOTYPE_KEYS) {
     const guide = parseGuide(FEATURE.replace('type: feature', `type: ${key}`));
     assert.equal(guide.frontmatter.type, key);
     let issues: LintIssue[] = [];
     assert.doesNotThrow(() => { issues = lintGuide(guide, ctx); }, `lintGuide threw for type: ${key}`);
     assert.ok(errorsOf(issues, 'frontmatter').some(i => i.message.includes('字段 type')), key);
+    assert.deepEqual(errorsOf(issues, 'sections'), [], key);
   }
 });
 

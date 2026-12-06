@@ -1,13 +1,14 @@
 /**
  * lint-bdd.ts — BDD convention checks
  *
- * Check B: Tag compliance (every Scenario in .feature must have at least one required tag)
+ * Check B: Tag compliance (every scenario in .feature must have at least one required tag)
  * Check C: Step locator prohibition (no direct page.locator / page.getBy etc. in steps)
  * Check D: Test data naming (e2e- strings must be ASCII only)
  * Check E: Stability rules (no raw waitForTimeout, no bare CSS selector in steps)
- * Check F: Case ID tag coverage (every Scenario has exactly one valid case-ID tag, e.g. @AUTH-LGN-001)
+ * Check F: Case ID tag coverage (every scenario has exactly one valid case-ID tag, e.g. @AUTH-LGN-001)
  * Check G: CSV structure (every case row has 16 columns; Execution Type is one of
- *          the canonical Chinese values; vibejet keeps one Chinese case file)
+ *          the canonical Chinese values; a 用例编号 is documented in one row only,
+ *          across all case files; vibejet keeps one Chinese case file)
  * Check H: API-first — no page.request.* in steps/pages (report-only during the
  *          framework refactor migration; data ops belong in core/api).
  * Check I: controlledWait budget — global controlledWait/workaroundSleep count
@@ -19,6 +20,10 @@
  * bilingual-sync check — the runner only executes plain English *.feature files,
  * and keeping a Chinese feature companion in lockstep proved more churn than
  * value. (Case documentation lives in cases/manual-test-cases-cn.csv — see Check G.)
+ *
+ * The checks read the files Playwright runs (config/playwright.config.ts), not a narrower
+ * layout: every .feature under modules/ and every .ts below a steps/ directory, at any
+ * depth, modules/common included.
  *
  * Exit 0 only when all checks pass.
  */
@@ -60,6 +65,44 @@ function findModuleSubdirs(name: string): string[] {
   return out;
 }
 
+// The feature files Checks B and F read: every .feature under modules/, wherever it sits.
+// Playwright's glob is modules/**/*.feature (config/playwright.config.ts), which also runs a
+// file in features/<sub>/, next to features/ or under modules/common. *.pending.feature is
+// linted as well (as before), so a scenario is already tagged by the time it is activated;
+// *.cn.feature is not authored (see the NOTE above).
+function listFeatureFiles(): string[] {
+  const out: string[] = [];
+  function walk(dir: string): void {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) walk(full);
+      else if (e.name.endsWith('.feature') && !e.name.endsWith('.cn.feature')) out.push(full);
+    }
+  }
+  walk(MODULES_DIR);
+  return out;
+}
+
+// The step files Playwright loads: modules/**/steps/**/*.ts — every .ts at any depth below a
+// directory named `steps`, modules/common included.
+function listStepFiles(): string[] {
+  const out: string[] = [];
+  function walk(dir: string, belowSteps: boolean): void {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) walk(full, belowSteps || e.name === 'steps');
+      else if (belowSteps && e.name.endsWith('.ts')) out.push(full);
+    }
+  }
+  walk(MODULES_DIR, false);
+  return out;
+}
+
+// A line that starts a runnable scenario. Gherkin spells each kind two ways — `Scenario` /
+// `Example` and `Scenario Outline` / `Scenario Template` — and playwright-bdd generates a test
+// for all four. `Examples:` (the table of an outline) does not match: the colon must follow.
+const SCENARIO_LINE = /^\s*(?:Scenario(?: Outline| Template)?|Example):/;
+
 // ── ANSI colours ──────────────────────────────────────────────────────────
 
 const ESC = '';
@@ -82,29 +125,25 @@ const REQUIRED_TAGS = new Set(['@smoke', '@regression', '@slow', '@negative']);
 function checkTagCompliance(): TagComplianceResult {
   const violations: string[] = [];
 
-  for (const featDir of findModuleSubdirs('features')) {
+  for (const enPath of listFeatureFiles()) {
+    const enFile = path.basename(enPath);
+    const lines = readLines(enPath);
 
-    const enFiles = fs.readdirSync(featDir).filter(f => f.endsWith('.feature') && !f.endsWith('.cn.feature'));
-    for (const enFile of enFiles) {
-      const enPath = path.join(featDir, enFile);
-      const lines = readLines(enPath);
+    for (let i = 0; i < lines.length; i++) {
+      if (SCENARIO_LINE.test(lines[i])) {
+        // Collect tag lines immediately before this scenario line
+        let j = i - 1;
+        const tagLines: string[] = [];
+        while (j >= 0 && /^\s*@/.test(lines[j])) {
+          tagLines.push(lines[j]);
+          j--;
+        }
 
-      for (let i = 0; i < lines.length; i++) {
-        if (/^\s*Scenario( Outline)?:/.test(lines[i])) {
-          // Collect tag lines immediately before this Scenario/Scenario Outline line
-          let j = i - 1;
-          const tagLines: string[] = [];
-          while (j >= 0 && /^\s*@/.test(lines[j])) {
-            tagLines.push(lines[j]);
-            j--;
-          }
-
-          const allTags = tagLines.join(' ');
-          const hasRequired = [...REQUIRED_TAGS].some(t => allTags.includes(t));
-          if (!hasRequired) {
-            const scenarioText = lines[i].trim();
-            violations.push(`${enFile} line ${i + 1}: ${scenarioText} — missing required tag (@smoke/@regression/@slow/@negative)`);
-          }
+        const allTags = tagLines.join(' ');
+        const hasRequired = [...REQUIRED_TAGS].some(t => allTags.includes(t));
+        if (!hasRequired) {
+          const scenarioText = lines[i].trim();
+          violations.push(`${enFile} line ${i + 1}: ${scenarioText} — missing required tag (@smoke/@regression/@slow/@negative)`);
         }
       }
     }
@@ -141,20 +180,7 @@ const FORBIDDEN_PATTERNS = [
 function checkStepLocators(): LocatorResult {
   const violations: string[] = [];
 
-  const allStepFiles: string[] = [];
-  for (const stepsDir of findModuleSubdirs('steps')) {
-    const files = fs.readdirSync(stepsDir).filter(f => f.endsWith('.steps.ts'));
-    for (const f of files) {
-      allStepFiles.push(path.join(stepsDir, f));
-    }
-  }
-  // Also check the cross-module common steps (findModuleSubdirs skips modules/common).
-  const commonStepsPath = path.join(MODULES_DIR, 'common', 'steps', 'common.steps.ts');
-  if (fs.existsSync(commonStepsPath)) {
-    allStepFiles.push(commonStepsPath);
-  }
-
-  for (const filePath of allStepFiles) {
+  for (const filePath of listStepFiles()) {
     const lines = readLines(filePath);
     const fileName = path.basename(filePath);
 
@@ -164,8 +190,8 @@ function checkStepLocators(): LocatorResult {
       // Skip exempt lines
       if (line.includes('step-lint-exempt')) continue;
 
-      // common.steps.ts: allow the cross-context iframe-detection pattern (page.getByRole + frameLocator)
-      // but still flag anything that isn't part of that known pattern
+      // No file is exempt, modules/common included: a line that has to use a direct locator
+      // carries `step-lint-exempt` (checked above).
       for (const pattern of FORBIDDEN_PATTERNS) {
         if (pattern.test(line)) {
           violations.push(`${fileName}:${i + 1}: direct ${pattern.source.replace(/\\/g, '')} call — move to POM`);
@@ -226,7 +252,7 @@ function checkTestDataNaming(): TestDataResult {
 }
 
 // ── Check F: Case ID tag coverage ────────────────────────────────────────────
-// Every Scenario / Scenario Outline in an EN .feature file must have exactly one case-ID tag
+// Every scenario (any keyword, see SCENARIO_LINE) in an EN .feature file must have exactly one case-ID tag
 // of the form @{MODULE}-{FEATURE}-{NNN} (uppercase, digits), e.g. @AUTH-LGN-001.
 // No duplicate case-ID tags across all modules.
 
@@ -243,52 +269,46 @@ function checkTcTagCoverage(): TcTagResult {
   const violations: string[] = [];
   const seenTags = new Map<string, string>(); // tag value → first file
 
-  for (const featDir of findModuleSubdirs('features')) {
+  for (const enPath of listFeatureFiles()) {
+    const enFile = path.basename(enPath);
+    const lines = readLines(enPath);
 
-    const enFiles = fs.readdirSync(featDir)
-      .filter(f => f.endsWith('.feature') && !f.endsWith('.cn.feature'));
+    for (let i = 0; i < lines.length; i++) {
+      if (!SCENARIO_LINE.test(lines[i])) continue;
 
-    for (const enFile of enFiles) {
-      const enPath = path.join(featDir, enFile);
-      const lines = readLines(enPath);
+      // Collect tag lines immediately before this scenario line
+      let j = i - 1;
+      const tagLines: string[] = [];
+      while (j >= 0 && /^\s*@/.test(lines[j])) {
+        tagLines.push(lines[j]);
+        j--;
+      }
+      const allTagsStr = tagLines.join(' ');
+      const tcTags = allTagsStr.match(/@[A-Z]{2,5}-[A-Z0-9]+-\d{3,4}\b/g) ?? [];
 
-      for (let i = 0; i < lines.length; i++) {
-        if (!/^\s*Scenario( Outline)?:/.test(lines[i])) continue;
+      if (tcTags.length === 0) {
+        violations.push(`${enFile} line ${i + 1}: missing case-ID tag (e.g. @AUTH-LGN-001)`);
+        continue;
+      }
+      if (tcTags.length > 1) {
+        violations.push(`${enFile} line ${i + 1}: multiple case-ID tags: ${tcTags.join(', ')}`);
+        continue;
+      }
 
-        // Collect tag lines immediately before this Scenario/Scenario Outline line
-        let j = i - 1;
-        const tagLines: string[] = [];
-        while (j >= 0 && /^\s*@/.test(lines[j])) {
-          tagLines.push(lines[j]);
-          j--;
-        }
-        const allTagsStr = tagLines.join(' ');
-        const tcTags = allTagsStr.match(/@[A-Z]{2,5}-[A-Z0-9]+-\d{3,4}\b/g) ?? [];
+      const tc = tcTags[0];
+      if (!tc) {
+        violations.push(`${enFile} line ${i + 1}: missing case-ID tag (e.g. @AUTH-LGN-001)`);
+        continue;
+      }
+      if (!TC_TAG_RE.test(tc)) {
+        violations.push(`${enFile} line ${i + 1}: invalid case-ID tag "${tc}" — expected @MODULE-FEATURE-NNN`);
+      }
 
-        if (tcTags.length === 0) {
-          violations.push(`${enFile} line ${i + 1}: missing case-ID tag (e.g. @AUTH-LGN-001)`);
-          continue;
-        }
-        if (tcTags.length > 1) {
-          violations.push(`${enFile} line ${i + 1}: multiple case-ID tags: ${tcTags.join(', ')}`);
-          continue;
-        }
-
-        const tc = tcTags[0];
-        if (!tc) {
-          violations.push(`${enFile} line ${i + 1}: missing case-ID tag (e.g. @AUTH-LGN-001)`);
-          continue;
-        }
-        if (!TC_TAG_RE.test(tc)) {
-          violations.push(`${enFile} line ${i + 1}: invalid case-ID tag "${tc}" — expected @MODULE-FEATURE-NNN`);
-        }
-
-        const key = tc;
-        if (seenTags.has(key)) {
-          violations.push(`${enFile} line ${i + 1}: duplicate case-ID tag ${tc} (first seen in ${seenTags.get(key)})`);
-        } else {
-          seenTags.set(key, enFile);
-        }
+      const key = tc;
+      if (seenTags.has(key)) {
+        violations.push(`${enFile} line ${i + 1}: duplicate case-ID tag ${tc} (first seen in ${seenTags.get(key)})`);
+      } else {
+        seenTags.set(key, enFile);
       }
     }
   }
@@ -300,32 +320,26 @@ function checkTcTagCoverage(): TcTagResult {
 
 function checkStability(): { passed: boolean; violations: string[] } {
   const violations: string[] = [];
-  for (const stepsDir of findModuleSubdirs('steps')) {
+  for (const filePath of listStepFiles()) {
+    const lines = readLines(filePath);
+    const rel = path.relative(MODULES_DIR, filePath);
 
-    const stepFiles = fs.readdirSync(stepsDir).filter(f => f.endsWith('.steps.ts'));
+    lines.forEach((line, i) => {
+      const lineNum = i + 1;
+      const trimmed = line.trim();
+      // Skip comments
+      if (trimmed.startsWith('//')) return;
 
-    for (const file of stepFiles) {
-      const filePath = path.join(stepsDir, file);
-      const lines = readLines(filePath);
-      const rel = path.relative(MODULES_DIR, filePath);
+      // Rule 1: no waitForTimeout in step files
+      if (/page\.waitForTimeout\(/.test(line)) {
+        violations.push(`${rel}:${lineNum}: waitForTimeout in step — move to POM or use wait-utils`);
+      }
 
-      lines.forEach((line, i) => {
-        const lineNum = i + 1;
-        const trimmed = line.trim();
-        // Skip comments
-        if (trimmed.startsWith('//')) return;
-
-        // Rule 1: no waitForTimeout in step files
-        if (/page\.waitForTimeout\(/.test(line)) {
-          violations.push(`${rel}:${lineNum}: waitForTimeout in step — move to POM or use wait-utils`);
-        }
-
-        // Rule 2: no bare CSS class selector in step files (div.xxx, span.xxx)
-        if (/(?<![.\w])page\.locator\(\s*['"`][a-z]+(\.[\w-]+)+/.test(line)) {
-          violations.push(`${rel}:${lineNum}: CSS class selector in step — move to POM`);
-        }
-      });
-    }
+      // Rule 2: no bare CSS class selector in step files (div.xxx, span.xxx)
+      if (/(?<![.\w])page\.locator\(\s*['"`][a-z]+(\.[\w-]+)+/.test(line)) {
+        violations.push(`${rel}:${lineNum}: CSS class selector in step — move to POM`);
+      }
+    });
   }
 
   const rawWaitRoots = [
@@ -420,6 +434,9 @@ function isBlankRow(r: string[]): boolean {
 
 function checkCsvStructure(): { passed: boolean; violations: string[] } {
   const violations: string[] = [];
+  // A 用例编号 names exactly one documented case, across every case file: classify-cases and the
+  // coverage report key their maps by ID, so a second row with the same ID silently replaces the first.
+  const firstDocumentedAt = new Map<string, string>();
 
   function validateFile(filePath: string, allowed: Set<string>): void {
     const rel = path.relative(MODULES_DIR, filePath);
@@ -429,6 +446,12 @@ function checkCsvStructure(): { passed: boolean; violations: string[] } {
       if (isBlankRow(r)) return;
       const caseId = (r[0] ?? '').trim();
       if (caseId === '' || caseId === 'Case ID' || caseId === '用例编号') return;
+      const documentedAt = firstDocumentedAt.get(caseId);
+      if (documentedAt) {
+        violations.push(`${rel}:${lineNo}: duplicate 用例编号 ${caseId} (first documented at ${documentedAt})`);
+      } else {
+        firstDocumentedAt.set(caseId, `${rel}:${lineNo}`);
+      }
       if (r.length !== CSV_COLUMN_COUNT) {
         violations.push(`${rel}:${lineNo}: ${caseId} has ${r.length} columns (expected ${CSV_COLUMN_COUNT}) — likely 串列/column shift`);
       }
@@ -482,11 +505,10 @@ function checkBackendUnitRows(): { passed: boolean; violations: string[] } {
 
 function checkApiInSteps(): { passed: boolean; violations: string[] } {
   const violations: string[] = [];
-  for (const dir of [...findModuleSubdirs('steps'), ...findModuleSubdirs('pages')]) {
-    for (const f of fs.readdirSync(dir).filter(n => n.endsWith('.ts'))) {
-      const full = path.join(dir, f);
-      violations.push(...findApiCallViolations(path.relative(MODULES_DIR, full), fs.readFileSync(full, 'utf-8')));
-    }
+  const pageFiles = findModuleSubdirs('pages')
+    .flatMap(dir => fs.readdirSync(dir).filter(n => n.endsWith('.ts')).map(n => path.join(dir, n)));
+  for (const full of [...listStepFiles(), ...pageFiles]) {
+    violations.push(...findApiCallViolations(path.relative(MODULES_DIR, full), fs.readFileSync(full, 'utf-8')));
   }
   return { passed: violations.length === 0, violations };
 }

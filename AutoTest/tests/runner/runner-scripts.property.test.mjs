@@ -5,7 +5,7 @@
 // (~0.2 s for tsx), so one run checks a whole batch of generated inputs and runs go in parallel.
 // Inputs come from fast-check with a fixed seed. Counterexamples are registered with
 // counterexample(): a strict expected failure (see counterexample.mjs); their bracket may add
-// `latent, <why nothing in today's tree reaches it>`.
+// `latent, <why nothing in today's tree reaches it>`. None is open in this file.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'fs';
@@ -16,7 +16,6 @@ import { fileURLToPath } from 'url';
 import fc from 'fast-check';
 import { parseCsvLine, splitRecords } from '../../core/runner/lib/case-index.mjs';
 import { classify, EXEC_TYPE_CN } from '../../core/runner/lib/classify-rules.mjs';
-import { counterexample } from './counterexample.mjs';
 
 const SEED = 20261205;
 const AUTOTEST = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -250,27 +249,28 @@ test('lint-bdd verdict on the real modules tree is unchanged by CRLF line ending
 
 const UNTAGGED = 'Feature: generated\n\n  Scenario: untagged\n    Given x\n';
 
-// invariant [COUNTEREXAMPLE; latent, no feature file sits in these locations today]: lint-bdd checks
-// every feature file the runner executes. Playwright's
-// glob is modules/**/*.feature, but Checks B and F only list files directly inside a directory named
-// `features` under a non-common module, so these three locations run unlinted (residual of fbee86b).
-counterexample('lint-bdd checks every feature file Playwright runs', 'features in features/<sub>/, next to features/, or under modules/common are executed but never linted', async () => {
+// invariant [TESTED]: lint-bdd checks every feature file the runner executes. Playwright's glob is
+// modules/**/*.feature, so Checks B and F read every .feature under modules/ — in features/<sub>/,
+// next to features/ and under modules/common too, not only the files directly inside a directory
+// named `features` under a non-common module (residual of fbee86b).
+test('lint-bdd checks every feature file Playwright runs', async () => {
   const locations = ['modules/demo/feat/features/sub/a.feature', 'modules/demo/feat/b.feature', 'modules/common/features/c.feature'];
   await withRoot(async (root) => {
     for (const rel of locations) write(root, rel, UNTAGGED);
     const result = await lint(root);
     for (const rel of locations) {
       assert.ok(result.check('B').violations.some((v) => v.startsWith(`${path.basename(rel)} line 3:`)), `untagged scenario in ${rel} not reported`);
+      assert.ok(result.check('F').violations.some((v) => v.startsWith(`${path.basename(rel)} line 3: missing case-ID tag`)), `scenario without a case ID in ${rel} not reported`);
     }
     assert.equal(result.status, 1);
   });
 });
 
-// invariant [COUNTEREXAMPLE; latent, no scenario uses these keywords today]: every scenario the
-// Gherkin parser yields carries a required tag and a
-// case ID. Checks B and F only recognise the keywords `Scenario:` and `Scenario Outline:`; the
-// synonyms `Example:` and `Scenario Template:` produce runnable tests that are never checked.
-counterexample('lint-bdd checks scenarios written with the Example / Scenario Template keywords', 'an untagged "Example:" or "Scenario Template:" scenario passes Checks B and F', async () => {
+// invariant [TESTED]: every scenario the Gherkin parser yields carries a required tag and a case ID,
+// whichever keyword introduces it — Checks B and F recognise `Scenario:` and `Scenario Outline:` and
+// their synonyms `Example:` and `Scenario Template:`. The `Examples:` table of an outline is not a
+// scenario (exactly two violations per check below).
+test('lint-bdd checks scenarios written with the Example / Scenario Template keywords', async () => {
   await withRoot(async (root) => {
     write(root, 'modules/demo/feat/features/demo.feature', [
       'Feature: generated', '', '  Example: untagged example', '    Given x', '',
@@ -283,30 +283,52 @@ counterexample('lint-bdd checks scenarios written with the Example / Scenario Te
   });
 });
 
-// invariant [COUNTEREXAMPLE; latent, the unchecked files (session.steps.ts, e2e-cleanup.steps.ts)
-// hold no direct locator today]: lint-bdd checks every step file Playwright loads. The step glob is
-// modules/**/steps/**/*.ts, but Check C lists only *.steps.ts directly inside a module's steps/
-// directory plus modules/common/steps/common.steps.ts.
-counterexample('lint-bdd checks every step file Playwright loads', 'steps/<sub>/*.steps.ts and modules/common/steps/<other>.steps.ts skip the direct-locator check', async () => {
-  const locations = ['modules/demo/feat/steps/sub/nested.steps.ts', 'modules/common/steps/session.steps.ts'];
+// invariant [TESTED]: lint-bdd checks every step file Playwright loads. The step glob is
+// modules/**/steps/**/*.ts, so the step checks (C direct locator, E stability, H page.request) read
+// every .ts at any depth below a steps/ directory, modules/common included — not only *.steps.ts
+// directly inside a module's steps/ directory plus modules/common/steps/common.steps.ts.
+test('lint-bdd checks every step file Playwright loads', async () => {
+  const locations = [
+    'modules/demo/feat/steps/sub/nested.steps.ts', 'modules/common/steps/session.steps.ts', 'modules/demo/feat/steps/shared.ts',
+  ];
+  const source = [
+    "await page.getByRole('button').click();", "await page.locator('div.cls').click();", 'await page.waitForTimeout(100);',
+    'await page.request.get(url);', '',
+  ].join('\n');
   await withRoot(async (root) => {
-    for (const rel of locations) write(root, rel, "await page.getByRole('button').click();\n");
+    for (const rel of locations) write(root, rel, source);
     const result = await lint(root);
+    const reported = (key, prefix) => result.check(key).violations.some((v) => v.startsWith(prefix));
     for (const rel of locations) {
-      assert.ok(result.check('C').violations.some((v) => v.startsWith(`${path.basename(rel)}:1:`)), `direct locator in ${rel} not reported`);
+      const inModules = path.relative('modules', rel);
+      assert.ok(reported('C', `${path.basename(rel)}:1:`), `direct locator in ${rel} not reported`);
+      assert.ok(reported('E', `${inModules}:2: CSS class selector`), `CSS selector in ${rel} not reported`);
+      assert.ok(reported('E', `${inModules}:3: waitForTimeout in step`), `waitForTimeout in ${rel} not reported`);
+      assert.ok(reported('H', `${inModules}:4:`), `page.request in ${rel} not reported`);
     }
+    assert.equal(result.status, 1);
   });
 });
 
-// invariant [COUNTEREXAMPLE; latent, no ID is documented twice today]: a case ID names exactly one
-// documented case. Check F rejects a duplicate
-// tag across features, but nothing rejects a duplicate 用例编号 in the case CSVs, where classify-cases
-// then keeps only the last row's class for both (Map keyed by ID).
-counterexample('lint-bdd rejects a case ID documented twice', 'the same 用例编号 in two rows (same file or two modules) passes every check', async () => {
+// invariant [TESTED]: a case ID names exactly one documented case. Check G rejects a 用例编号 that
+// appears in a second row — of the same file or of another module's file — and names where it was
+// first documented (classify-cases and the coverage report key their maps by ID, so the later row
+// would silently replace the earlier one).
+test('lint-bdd rejects a case ID documented twice', async () => {
   await withRoot(async (root) => {
     write(root, 'modules/aa/feat/cases/manual-test-cases-cn.csv', toCsv([HEADER, caseRow('AA-FT-001'), caseRow('AA-FT-001', { title: 'another case' })]));
     write(root, 'modules/bb/feat/cases/manual-test-cases-cn.csv', toCsv([HEADER, caseRow('AA-FT-001', { title: 'third case' })]));
-    assert.equal((await lint(root)).status, 1);
+    const result = await lint(root);
+    assert.equal(result.status, 1);
+    // Three rows share the ID: one is the first documented (whichever file is read first), the other
+    // two are each reported with their own location and the first one's.
+    const rows = ['aa/feat/cases/manual-test-cases-cn.csv:2', 'aa/feat/cases/manual-test-cases-cn.csv:3', 'bb/feat/cases/manual-test-cases-cn.csv:2'];
+    const reported = result.check('G').violations.map((v) => /^(\S+): duplicate 用例编号 AA-FT-001 \(first documented at (\S+)\)$/.exec(v));
+    assert.equal(reported.length, 2);
+    assert.ok(reported.every(Boolean), result.check('G').violations.join('\n'));
+    assert.equal(reported[0][2], reported[1][2]);
+    assert.deepEqual([reported[0][2], ...reported.map((m) => m[1])].sort(), rows);
+    for (const key of GATING.filter((k) => k !== 'G')) assert.ok(result.check(key).passed, `Check ${key}`);
   });
 });
 

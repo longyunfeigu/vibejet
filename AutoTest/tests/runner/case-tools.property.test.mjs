@@ -2,7 +2,8 @@
 // Each test names the fixed bug (`// bug <sha>: …`) or the invariant with its evidence level
 // (`// invariant [PROVED-EXHAUSTIVE | TESTED | COUNTEREXAMPLE]: …`). A COUNTEREXAMPLE bracket may
 // add `latent, <why nothing in today's tree reaches it>`. Counterexamples assert the invariant and
-// are registered with counterexample(): a strict expected failure (see counterexample.mjs).
+// are registered with counterexample(): a strict expected failure (see counterexample.mjs). None is
+// open in this file.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'fs';
@@ -18,7 +19,6 @@ import {
   BACKEND_UNIT_CN, EXEC_TYPES_CN, collectFeatureCaseIds, countControlledWaits, findApiCallViolations,
   findBackendUnitViolations,
 } from '../../core/runner/lib/guardrails.mjs';
-import { counterexample } from './counterexample.mjs';
 
 // Fixed seed: every run explores the same examples.
 const RUNS = { seed: 20261205, numRuns: 200 };
@@ -172,15 +172,17 @@ test('buildCaseIndex: one case per CSV row, cells intact, automated iff tagged',
   ), FS_RUNS);
 });
 
-// invariant [COUNTEREXAMPLE; latent, no feature file holds a commented-out scenario today]:
-// "automated" means a runnable scenario carries the tag. A scenario that
-// was commented out still counts, because the whole file text is scanned for @ID tokens.
-counterexample('a commented-out scenario is not counted as automated', 'collectAutomatedIds scans comments, so a disabled scenario still counts as automated', () => {
+// invariant [TESTED]: "automated" means a runnable scenario carries the tag. A scenario that was
+// commented out does not count (collectAutomatedIds skips Gherkin comment lines), and commenting one
+// scenario out does not hide the live scenario next to it.
+test('a commented-out scenario is not counted as automated', () => {
   withTempDir((root) => {
     writeFile(root, 'modules/demo/feat/cases/manual-test-cases-cn.csv', toCsv([HEADER, ['DEMO-FT-001', ...HEADER.slice(1).map(() => '')]]));
-    writeFile(root, 'modules/demo/feat/features/demo.feature',
+    const feature = writeFile(root, 'modules/demo/feat/features/demo.feature',
       'Feature: demo\n\n  # @DEMO-FT-001 @regression\n  # Scenario: disabled until the flaky step is fixed\n  #   Given x\n');
     assert.equal(buildCaseIndex(root).automated, 0);
+    fs.appendFileSync(feature, '\n  @DEMO-FT-002 @regression\n  Scenario: live\n    Given x\n');
+    assert.deepEqual([...collectAutomatedIds(path.join(root, 'modules'))], ['DEMO-FT-002']);
   });
 });
 
@@ -267,14 +269,14 @@ test('replaceFieldInRecord replaces only the addressed cell', () => {
   ), RUNS);
 });
 
-// invariant [COUNTEREXAMPLE; latent, lint Check G rejects any row that is not 16 columns wide]: a
-// record shorter than the target column must keep its existing cells.
-// replaceFieldInRecord falls through with fieldStart = fieldEnd = 0 and glues the value in front of
-// the record, i.e. onto the case ID.
-counterexample('replaceFieldInRecord keeps existing cells when the column does not exist', 'an out-of-range column prepends the value to the record (case ID corrupted)', () => {
+// invariant [TESTED]: a record shorter than the target column keeps its existing cells —
+// replaceFieldInRecord returns it unchanged, byte for byte, when the column does not exist.
+test('replaceFieldInRecord keeps existing cells when the column does not exist', () => {
   fc.assert(fc.property(fc.array(cellText, { minLength: 1, maxLength: 6 }), fc.integer({ min: 0, max: 4 }), (cells, extra) => {
-    const out = replaceFieldInRecord(cells.map(csvEncode).join(','), cells.length + extra, '自动化测试');
+    const record = cells.map(csvEncode).join(',');
+    const out = replaceFieldInRecord(record, cells.length + extra, '自动化测试');
     assert.deepEqual(parseCsvLine(out).slice(0, cells.length), cells);
+    assert.equal(out, record);
   }), RUNS);
 });
 
@@ -313,17 +315,25 @@ test('patchCsv: only the Execution Type cell of mapped rows changes; second run 
   })), FS_RUNS);
 });
 
-// invariant [COUNTEREXAMPLE; latent, lint Check G rejects any row that is not 16 columns wide]:
-// `classify-cases --write` never changes a case ID. A row with fewer
-// columns than the Execution Type column (a truncated / column-shifted row) gets the new value glued
-// in front of its case ID.
-counterexample('patchCsv never rewrites the case ID of a short row', 'a row with fewer than 8 columns becomes "自动化测试<CASE-ID>,…" after --write', () => {
+// invariant [TESTED]: `classify-cases --write` never changes a case ID. A row with fewer columns than
+// the Execution Type column (a truncated / column-shifted row) has no cell to patch: it is left
+// byte-identical and not counted as changed, while the complete rows of the same file are still patched.
+test('patchCsv never rewrites the case ID of a short row', () => {
   withTempDir((dir) => {
     const short = ['AUTH-LGN-001', 'REQ', 'auth', '登录', '标题', '冒烟', 'P0'];
     const file = writeFile(dir, 'manual-test-cases-cn.csv', toCsv([HEADER, short]));
-    patchCsv(file, new Map([['AUTH-LGN-001', 'AUTO']]), true);
+    const original = fs.readFileSync(file, 'utf8');
+    assert.equal(patchCsv(file, new Map([['AUTH-LGN-001', 'AUTO']]), true), 0);
     const [, row] = splitRecords(fs.readFileSync(file, 'utf8')).map(parseCsvLine);
     assert.equal(row[ID_COL], 'AUTH-LGN-001');
+    assert.equal(fs.readFileSync(file, 'utf8'), original);
+
+    const complete = HEADER.map((_, col) => (col === ID_COL ? 'AUTH-LGN-002' : ''));
+    fs.writeFileSync(file, toCsv([HEADER, short, complete]));
+    assert.equal(patchCsv(file, new Map([['AUTH-LGN-001', 'AUTO'], ['AUTH-LGN-002', 'AUTO']]), true), 1);
+    const [, shortAfter, completeAfter] = splitRecords(fs.readFileSync(file, 'utf8')).map(parseCsvLine);
+    assert.deepEqual(shortAfter, short);
+    assert.deepEqual(completeAfter, complete.map((cell, col) => (col === EXEC_COL ? EXEC_TYPE_CN.AUTO : cell)));
   });
 });
 
@@ -375,11 +385,13 @@ test('countControlledWaits equals the number of call sites when each line holds 
   }), RUNS);
 });
 
-// invariant [COUNTEREXAMPLE; latent, no line holds two calls today]: the ratchet counts call sites.
-// It counts lines, so a second call added
-// to a line that already has one does not raise the budget.
-counterexample('countControlledWaits counts every call site on a line', 'two calls on one line count as 1, so the Check I ratchet misses the added wait', () => {
+// invariant [TESTED]: the ratchet counts call sites, not lines — a call added to a line that already
+// holds one raises the count, for any number of calls on the line.
+test('countControlledWaits counts every call site on a line', () => {
   assert.equal(countControlledWaits("await controlledWait(page, 300, 'a'); await controlledWait(page, 300, 'b');"), 2);
+  fc.assert(fc.property(fc.array(fc.constantFrom('controlledWait', 'workaroundSleep'), { minLength: 1, maxLength: 5 }), (names) => {
+    assert.equal(countControlledWaits(names.map((name) => `await ${name}(page, 300, 'x');`).join(' ')), names.length);
+  }), RUNS);
 });
 
 // invariant [TESTED]: Check J only ever speaks about 后端单测 rows. Any other execution type yields no
@@ -475,10 +487,11 @@ test('real tree: no @smoke scenario lives in the placeholder home module', () =>
   }
 });
 
-// invariant [COUNTEREXAMPLE]: a row's 用例类型 and its execution tag are the same fact written twice
+// invariant [PROVED-EXHAUSTIVE]: a row's 用例类型 and its execution tag are the same fact written twice
 // (prd-to-bdd SKILL.md "Case Type values": 冒烟 = @smoke, 回归 = @regression / @slow, 负向 = @negative).
-// 79f4024 moved AUTH-LGN-005 to @smoke but left its 用例类型 at 回归 (it updated HOME-DSH-001's type).
-counterexample('real tree: 用例类型 agrees with the execution tag of every case', 'AUTH-LGN-005 is 用例类型 回归 but tagged @smoke', () => {
+// Enumerates every row of every case CSV. (79f4024 moved AUTH-LGN-005 to @smoke but left its 用例类型
+// at 回归; the row now says 冒烟.)
+test('real tree: 用例类型 agrees with the execution tag of every case', () => {
   const TAGS_OF_TYPE = { 冒烟: ['@smoke'], 回归: ['@regression', '@slow'], 负向: ['@negative'] };
   for (const { cells } of realCaseRows()) {
     const executionTags = cells[TAG_COL].trim().split(/\s+/).filter((tag) => tag && !isCaseTag(tag));

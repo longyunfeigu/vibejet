@@ -143,9 +143,12 @@ const frontmatterRule: Rule = ({ frontmatter: fm }) => {
 };
 
 const sectionsRule: Rule = ({ frontmatter, sections }) => {
-  const type = frontmatter.type as GuideType;
-  const required = REQUIRED_SECTIONS[type];
-  if (!required) return [];
+  const { type } = frontmatter;
+  // Only a declared guide type has required sections (the frontmatter rule reports any other value).
+  // Looking the raw value up in REQUIRED_SECTIONS would find Object.prototype members for a type
+  // such as `constructor`.
+  if (typeof type !== 'string' || !(GUIDE_TYPES as readonly string[]).includes(type)) return [];
+  const required = REQUIRED_SECTIONS[type as GuideType];
   return required
     .filter(id => isBlank(sections.get(id) ?? ''))
     .map(id => error('sections', `缺少章节或章节为空：## ${headingOf(id)}`));
