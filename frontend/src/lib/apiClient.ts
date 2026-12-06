@@ -1,6 +1,6 @@
 import axios, { type AxiosError, type InternalAxiosRequestConfig } from 'axios';
 
-import { clearSession, getSession, setSession } from '@/lib/authStore';
+import { clearSession, getLoginSerial, getSession, renewSession } from '@/lib/authStore';
 import { toSession, type TokenPairResponse } from '@/lib/tokenPair';
 
 // VITE_API_URL 留空时 baseURL 为相对路径 `/api/v1`，由 Vite dev 代理转发到后端，避免 CORS。
@@ -10,33 +10,40 @@ const baseURL = `${import.meta.env.VITE_API_URL ?? ''}/api/v1`;
 export const apiClient = axios.create({
   baseURL,
   withCredentials: true,
+  // apiClient 只和自己的后端说话：url 一律当成 baseURL 下的路径。axios 默认遇到绝对地址或 `//host/…`
+  // 就不拼 baseURL，而下面的拦截器照样带上 Bearer——token 会被送到别的源。
+  // 访问别的源（如预签名上传地址）请直接用 fetch，不要走 apiClient。
+  allowAbsoluteUrls: false,
 });
+
+interface RetriableConfig extends InternalAxiosRequestConfig {
+  _retried?: boolean;
+  // 请求发出时的登录序号（authStore.getLoginSerial）
+  _loginSerial?: number;
+}
 
 // 后端 /api/v1 为 Bearer 鉴权：每次请求从会话存储读取 access token 注入 Authorization 头。
 // 登录态由 authStore 单一持有，这里只读；无会话时不加头(如登录、Google 换 token 等公开端点)。
-apiClient.interceptors.request.use((config) => {
+apiClient.interceptors.request.use((config: RetriableConfig) => {
   const token = getSession()?.accessToken;
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }
+  config._loginSerial = getLoginSerial();
   return config;
 });
 
 // 发放 token 的公开端点：其自身 401 不应触发刷新(否则递归)；受保护端点(如 /auth/me)才触发。
-const TOKEN_ENDPOINTS = [
-  '/auth/login',
-  '/auth/register',
-  '/auth/refresh',
-  '/auth/google',
-  '/auth/oauth',
-];
+const TOKEN_ENDPOINTS = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/google'];
+// /auth/oauth/{provider}：provider 是路径里的一段
+const OAUTH_TOKEN_ENDPOINT = /^\/auth\/oauth\/[^/]+$/;
 
+// 只看路径、整段比对：/auth/login-history、/documents?next=/auth/login 这类受保护地址
+// 只是含有同样的片段，不是发 token 的端点。
 function isTokenEndpoint(url: string | undefined): boolean {
-  return url !== undefined && TOKEN_ENDPOINTS.some((path) => url.includes(path));
-}
-
-interface RetriableConfig extends InternalAxiosRequestConfig {
-  _retried?: boolean;
+  if (url === undefined) return false;
+  const path = url.split(/[?#]/, 1)[0];
+  return TOKEN_ENDPOINTS.includes(path) || OAUTH_TOKEN_ENDPOINT.test(path);
 }
 
 // 刷新失败的原因：status 为后端响应码；网络错误等拿不到响应时为 null。
@@ -73,7 +80,7 @@ async function requestNewAccessToken(refreshToken: string): Promise<string> {
     throw new RefreshError('session changed during refresh', null);
   }
   const session = toSession(body.data);
-  setSession(session);
+  renewSession(session);
   return session.accessToken;
 }
 
@@ -113,8 +120,14 @@ apiClient.interceptors.response.use(
       return Promise.reject(error);
     }
 
-    // 请求发出后会话已经变了(别的请求已刷新完，或换了账号)：401 属于旧 token，
-    // 直接用当前 token 重放一次，不再刷新、也不能因此清掉新会话。
+    // 请求发出之后又登录过一次(登出再登录，可能已经换了账号)：这个 401 属于上一次登录。
+    // 请求只能以发出它的那个账号的身份重放，所以不重放、不刷新，也不动新会话，原样抛出。
+    if (config._loginSerial !== getLoginSerial()) {
+      return Promise.reject(error);
+    }
+
+    // 还是同一次登录，只是 token 已经被别的请求刷新过：401 属于旧 token，
+    // 直接用当前 token 重放一次，不再刷新。
     if (config.headers.Authorization !== `Bearer ${session.accessToken}`) {
       config._retried = true;
       config.headers.Authorization = `Bearer ${session.accessToken}`;

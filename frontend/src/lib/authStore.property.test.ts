@@ -173,13 +173,15 @@ describe('已修复的 bug → 属性', () => {
 describe('不变量', () => {
   // invariant [TESTED]: 任意操作序列下，内存态 / localStorage / 订阅通知 / query 缓存始终互相一致
   //   - getSession() 要么是 null，要么恰好是两个字符串字段（两个 token 同有同无）
-  //   - 快照引用只在 setSession / clearSession 时变（useSyncExternalStore 的要求）
-  //   - 每次 set/clear 恰好通知订阅者一次，退订后不再通知
-  //   - set/clear 之后存储里的内容解码回来就是内存里的会话；刷新页面读回的就是存储里的那一个
+  //   - 快照引用只在 setSession / renewSession / clearSession 时变（useSyncExternalStore 的要求）
+  //   - 每次 set/renew/clear 恰好通知订阅者一次，退订后不再通知
+  //   - set/renew/clear 之后存储里的内容解码回来就是内存里的会话；刷新页面读回的就是存储里的那一个
   //   - clearSession 之后 query 缓存为空
-  it('登录 / 登出 / 写缓存 / 篡改存储 / 刷新页面 / 订阅退订 的任意序列：四处状态始终一致', async () => {
+  //   - 登录序号恰好数的是本页加载以来登录了几次：setSession 加一；刷新 token、登出和别的操作都不动它
+  it('登录 / 刷新 token / 登出 / 写缓存 / 篡改存储 / 刷新页面 / 订阅退订 的任意序列：各处状态始终一致', async () => {
     interface Model {
       session: Session | null;
+      logins: number;
       heard: number;
       cached: Set<string>;
       extraHeard: number | null;
@@ -201,6 +203,7 @@ describe('不变量', () => {
           'refreshToken:string',
         ]);
       }
+      expect(store.getLoginSerial()).toBe(model.logins);
       expect(real.page.heard).toBe(model.heard);
       expect(real.extra?.heard ?? null).toBe(model.extraHeard);
       const cached = queryClient.getQueryCache().getAll();
@@ -225,6 +228,16 @@ describe('不变量', () => {
       sessionArb.map((session) =>
         command(`登录(${JSON.stringify(session)})`, async (model, real) => {
           real.page.store.setSession(session);
+          model.session = session;
+          model.logins += 1;
+          model.heard += 1;
+          if (model.extraHeard !== null) model.extraHeard += 1;
+          expect(decode(localStorage.getItem(storageKey))).toEqual(session);
+        }),
+      ),
+      sessionArb.map((session) =>
+        command(`刷新 token(${JSON.stringify(session)})`, async (model, real) => {
+          real.page.store.renewSession(session);
           model.session = session;
           model.heard += 1;
           if (model.extraHeard !== null) model.extraHeard += 1;
@@ -263,6 +276,7 @@ describe('不变量', () => {
           real.page = await loadPage();
           real.extra = null;
           model.session = decode(localStorage.getItem(storageKey));
+          model.logins = 0;
           model.heard = 0;
           model.extraHeard = null;
           model.cached.clear();
@@ -291,7 +305,13 @@ describe('不变量', () => {
       fc.asyncProperty(fc.commands(commandArbs, { maxCommands: 25 }), async (commands) => {
         localStorage.clear();
         const setup = async () => ({
-          model: { session: null, heard: 0, cached: new Set<string>(), extraHeard: null } as Model,
+          model: {
+            session: null,
+            logins: 0,
+            heard: 0,
+            cached: new Set<string>(),
+            extraHeard: null,
+          } as Model,
           real: { page: await loadPage(), extra: null } as Real,
         });
         await fc.asyncModelRun(setup, commands);

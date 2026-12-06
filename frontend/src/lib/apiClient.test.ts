@@ -150,7 +150,7 @@ describe('apiClient 401 单飞刷新拦截器', () => {
     expect(getSession()).toEqual({ accessToken: 'other-access', refreshToken: 'other-refresh' });
   });
 
-  it('换账号后才到的旧会话 401：不加入旧刷新、不清新会话，用新 token 重放', async () => {
+  it('换账号后才到的旧会话 401：不加入旧刷新、不清新会话，也不用新账号的 token 重放', async () => {
     const fetchMock = vi.fn(refreshOk);
     vi.stubGlobal('fetch', fetchMock);
     // 旧 token 的请求：第一个立即 401，第二个等到换账号之后才回 401
@@ -158,7 +158,9 @@ describe('apiClient 401 单飞刷新拦截器', () => {
     const lateGate = new Promise<void>((resolve) => {
       releaseLate = resolve;
     });
+    const sentAs: unknown[] = [];
     apiClient.defaults.adapter = async (config) => {
+      sentAs.push(config.headers.Authorization);
       if (config.headers.Authorization === 'Bearer other-access') return okResponse(config);
       if (config.url === '/late') await lateGate;
       throw unauthorized(config);
@@ -170,10 +172,34 @@ describe('apiClient 401 单飞刷新拦截器', () => {
     setSession({ accessToken: 'other-access', refreshToken: 'other-refresh' });
     releaseLate();
 
-    const lateResponse = await late;
+    await expect(late).rejects.toBeInstanceOf(AxiosError);
     await expect(early).rejects.toBeInstanceOf(AxiosError);
-    expect(lateResponse.status).toBe(200);
+    // 两个请求都是旧账号发的：谁也没有被换成新账号的身份再发一遍
+    expect(sentAs).toEqual(['Bearer old-access', 'Bearer old-access']);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(getSession()).toEqual({ accessToken: 'other-access', refreshToken: 'other-refresh' });
+  });
+
+  it('同一次登录里 token 已被别的请求刷新：晚到的旧 401 直接用新 token 重放，不再刷新', async () => {
+    const fetchMock = vi.fn(refreshOk);
+    vi.stubGlobal('fetch', fetchMock);
+    let releaseLate: () => void = () => {};
+    const lateGate = new Promise<void>((resolve) => {
+      releaseLate = resolve;
+    });
+    apiClient.defaults.adapter = async (config) => {
+      if (config.headers.Authorization === 'Bearer new-access') return okResponse(config);
+      if (config.url === '/late') await lateGate;
+      throw unauthorized(config);
+    };
+
+    const late = apiClient.get('/late');
+    const early = await apiClient.get('/early');
+    releaseLate();
+
+    expect(early.status).toBe(200);
+    expect((await late).status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(getSession()).toEqual({ accessToken: 'new-access', refreshToken: 'new-refresh' });
   });
 });

@@ -3,6 +3,7 @@ import { ArrowUpRight, CheckCircle2, Clock3, Rocket, ShieldCheck } from 'lucide-
 
 import { AppShell } from '@/components/layout';
 import { Button } from '@/components/ui/button';
+import { getDisplayName } from '@/features/auth';
 import { clearSession } from '@/lib/authStore';
 import { cn } from '@/lib/utils';
 
@@ -130,7 +131,7 @@ function ReadinessPanel() {
 export function HomeDashboard() {
   const { data: user } = useCurrentUser();
   const navigate = useNavigate();
-  const displayName = user.fullName || user.username;
+  const displayName = getDisplayName(user);
 
   function handleLogout() {
     clearSession();

@@ -17,7 +17,7 @@ import tokenPairSource from '../../lib/tokenPair.ts?raw';
 import viteEnvSource from '../../vite-env.d.ts?raw';
 import * as authApi from './api/authApi';
 import authApiSource from './api/authApi.ts?raw';
-import { extractAuthErrorMessage } from './helpers/authError';
+import { extractAuthErrorMessage, isAccountDeactivated } from './helpers/authError';
 import { getConfiguredOAuthProviders, type OAuthProviderConfig } from './helpers/oauthProviders';
 import oauthProvidersSource from './helpers/oauthProviders.ts?raw';
 import { startOAuthRedirect, takeStoredOAuthState } from './helpers/oauthRedirect';
@@ -429,36 +429,65 @@ describe('不变量：登录表单与后端契约', () => {
     );
   });
 
-  // invariant [TESTED]: loginSchema 恰好接受"两个字段都是非空字符串"的输入，多余字段不会进请求体
-  it('任意形状的输入：loginSchema 通过 ⇔ 用户名和密码都是非空字符串；通过时只留下这两个字段', () => {
-    const valueArb = fc.oneof(
-      fc.string(),
-      fc.constantFrom('', ' ', undefined, null, 0, false),
-      fc.anything(),
-    );
+  // invariant [TESTED]: loginSchema 恰好接受"两个字段都是字符串、长度在后端 LoginRequestDTO 的范围内"的输入，多余字段不会进请求体
+  // （表单放行的后端都收，后端收的表单都放行；长度按码点数，上限两侧的 ASCII 与表情都在取样里）
+  it('任意形状的输入：loginSchema 通过 ⇔ 用户名和密码都是长度在后端范围内的字符串；通过时只留下这两个字段', () => {
+    const valueArb = (rule: FieldRule) =>
+      fc.oneof(
+        fc.string(),
+        fc.constantFrom('', ' ', undefined, null, 0, false),
+        fc.anything(),
+        fc
+          .tuple(
+            fc.constantFrom('a', '😀'),
+            fc.constantFrom(rule.maxLength - 1, rule.maxLength, rule.maxLength + 1),
+          )
+          .map(([char, length]) => char.repeat(length)),
+      );
     fc.assert(
       fc.property(
         fc.record(
-          { username: valueArb, password: valueArb, remember: fc.boolean() },
+          {
+            username: valueArb(loginRules.username),
+            password: valueArb(loginRules.password),
+            remember: fc.boolean(),
+          },
           { requiredKeys: [] },
         ),
         (input) => {
           const { username, password } = input;
-          const valid =
-            typeof username === 'string' &&
-            username !== '' &&
-            typeof password === 'string' &&
-            password !== '';
 
           const parsed = loginSchema.safeParse(input);
 
-          expect(parsed.success).toBe(valid);
+          expect(parsed.success).toBe(backendAcceptsLogin(input));
           if (parsed.success) expect(parsed.data).toStrictEqual({ username, password });
         },
       ),
       { seed: SEED, numRuns: 300 },
     );
   });
+
+  // invariant [TESTED]: 前端表单校验拒绝的输入 ⊇ 后端拒绝的输入（表单放行的，后端都收）
+  // loginSchema 的长度上限照搬后端 LoginRequestDTO 的 max_length：超长输入在表单里就拦下，不用等后端 422
+  for (const field of Object.keys(loginRules)) {
+    it(`${field} 比后端上限多 1 个字符：loginSchema 不放行（与后端一致），提示里写的就是后端的上限`, () => {
+      const { maxLength } = loginRules[field];
+      for (const char of ['a', '😀']) {
+        const input = {
+          username: 'alice',
+          password: 'secret',
+          [field]: char.repeat(maxLength + 1),
+        };
+
+        const parsed = loginSchema.safeParse(input);
+
+        expect(parsed.success).toBe(backendAcceptsLogin(input));
+        expect(parsed.success).toBe(false);
+        expect(parsed.error?.issues.map((issue) => issue.path)).toEqual([[field]]);
+        expect(parsed.error?.issues[0].message).toContain(`最多 ${maxLength} 个字符`);
+      }
+    });
+  }
 
   // invariant [TESTED; exhaustive over every authApi export + the refresh request, one sample call each]: 前端发往后端 /auth 的每一个请求体，字段名与后端该路由的 DTO 一致（多一个少一个都是 422）
   // 域 = authApi 里每个发 token 的调用（sampleCalls 手工登记，类型检查保证不漏，每个只跑一组样例参数）+ apiClient 的刷新请求；后端一侧的路由和 DTO 从源码读出
@@ -653,6 +682,73 @@ describe('不变量：OAuth 跳转与回调', () => {
         vi.unstubAllGlobals();
       }),
       { seed: SEED, numRuns: 60 },
+    );
+  });
+
+  // invariant [TESTED]: 可选的环境变量留空 = 没配，走默认值
+  // APP_ID 用真值判断（留空 = 不启用）；AUTHORIZE_URL / REDIRECT_URI 同样：.env 里写了 key 没写值得到空串，不能拿空串去 new URL('')
+  // 域 = 每个 provider 的这两个可选变量"没配 / 留空"的全部组合
+  it('每个 provider 的 VITE_*_AUTHORIZE_URL / VITE_*_REDIRECT_URI 留空的每一种组合：配置与没配时相同，点登录按钮照常跳转', () => {
+    const optional = allOAuthProviders().flatMap(({ provider }) =>
+      ['AUTHORIZE_URL', 'REDIRECT_URI'].map((name) => `VITE_${provider.toUpperCase()}_${name}`),
+    );
+    for (const name of optional) vi.stubEnv(name, undefined);
+    const unset = getConfiguredOAuthProviders();
+    expect(unset.length).toBeGreaterThan(0);
+
+    for (let blanks = 1; blanks < 2 ** optional.length; blanks += 1) {
+      optional.forEach((name, bit) => vi.stubEnv(name, blanks & (2 ** bit) ? '' : undefined));
+
+      const configs = getConfiguredOAuthProviders();
+
+      expect(configs).toEqual(unset);
+      for (const config of configs) {
+        const assign = vi.fn<(url: string) => void>();
+        vi.stubGlobal('location', { assign });
+        startOAuthRedirect(config);
+        expect(assign).toHaveBeenCalledTimes(1);
+        vi.unstubAllGlobals();
+      }
+    }
+  });
+
+  // invariant [TESTED]: 防 CSRF 的 state 随机数来自密码学安全的随机源
+  // crypto.randomUUID 只在安全上下文（https / localhost）里有；http 部署时用 crypto.getRandomValues，不退到 Math.random
+  it('非安全上下文（没有 crypto.randomUUID，但有 getRandomValues）：state 只由 getRandomValues 给的字节决定，至少 128 位，不碰 Math.random', () => {
+    const [config] = allOAuthProviders();
+    const mathRandom = vi.spyOn(Math, 'random');
+    /** 让 getRandomValues 依次吐出 entropy 里的字节，发起一次授权；返回存下的 state 和实际取走的字节数 */
+    const stateFrom = (entropy: Uint8Array) => {
+      let taken = 0;
+      const getRandomValues = vi.fn(<T extends ArrayBufferView>(array: T): T => {
+        const bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
+        bytes.set(entropy.subarray(taken, taken + bytes.length));
+        taken += bytes.length;
+        return array;
+      });
+      vi.stubGlobal('crypto', { getRandomValues });
+      vi.stubGlobal('location', { assign: () => undefined });
+      startOAuthRedirect(config);
+      vi.unstubAllGlobals();
+      expect(getRandomValues).toHaveBeenCalled();
+      return { state: takeStoredOAuthState(), taken };
+    };
+    const entropyArb = fc.uint8Array({ minLength: 32, maxLength: 32 });
+    fc.assert(
+      fc.property(entropyArb, entropyArb, fc.boolean(), (bytes, others, same) => {
+        const first = stateFrom(bytes);
+        const second = stateFrom(same ? bytes : others);
+
+        expect(first.taken).toBeGreaterThanOrEqual(16);
+        expect(first.taken).toBeLessThanOrEqual(bytes.length);
+        const sameBytes =
+          String(bytes.subarray(0, first.taken)) ===
+          String((same ? bytes : others).subarray(0, first.taken));
+        // 字节相同 state 就相同（没有掺别的来源）；字节不同 state 就不同（编码不丢熵）
+        expect(first.state === second.state).toBe(sameBytes);
+        expect(mathRandom).not.toHaveBeenCalled();
+      }),
+      { seed: SEED, numRuns: 100 },
     );
   });
 
@@ -868,6 +964,52 @@ describe('不变量：路由守卫', () => {
 });
 
 describe('不变量：错误信息提取', () => {
+  // invariant [TESTED]: 前端认"账号已停用"的依据就是后端 UserInactiveException 发出来的那个信封：403 + error.type
+  // error.type 从后端源码读出；别的 403（网关、别的业务错误）、别的状态码上的同名 type、任何不是 axios 错误的值都不算
+  it('任意错误值：isAccountDeactivated 为真 ⇔ 这是一个 403 响应且 error.type 是后端 UserInactiveException 的 error_type', () => {
+    const exceptionsSource = repoFile('backend/domain/common/exceptions.py');
+    const inactiveType = /error_type="(\w+)"/.exec(
+      classBody(exceptionsSource, 'UserInactiveException(BusinessException)'),
+    )?.[1];
+    expect(inactiveType).toBeDefined();
+    const config = { headers: new AxiosHeaders() } as InternalAxiosRequestConfig;
+    const typeArb = fc.oneof(fc.constant(inactiveType), fc.string(), fc.jsonValue());
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          // 后端的错误信封：各种状态码 × 各种 error.type
+          fc
+            .tuple(fc.oneof(fc.constant(403), fc.integer({ min: 400, max: 599 })), typeArb)
+            .map(([status, type]) => ({
+              error: httpError(config, status, {
+                code: 30002,
+                message: 'x',
+                data: null,
+                error: { type },
+              }) as unknown,
+              expected: status === 403 && type === inactiveType,
+            })),
+          // 403 但响应体不是信封（网关的 HTML、空体、error 不是对象）
+          fc
+            .oneof(
+              fc.constantFrom(undefined, null, '', '<html>403 Forbidden</html>', 0, []),
+              fc.record({ error: fc.oneof(fc.constant(null), fc.string(), fc.integer()) }),
+            )
+            .map((data) => ({ error: httpError(config, 403, data) as unknown, expected: false })),
+          fc.constant({
+            error: new AxiosError('Network Error', AxiosError.ERR_NETWORK, config) as unknown,
+            expected: false,
+          }),
+          fc.anything().map((error) => ({ error, expected: false })),
+        ),
+        ({ error, expected }) => {
+          expect(isAccountDeactivated(error)).toBe(expected);
+        },
+      ),
+      { seed: SEED, numRuns: 300 },
+    );
+  });
+
   // invariant [TESTED]: extractAuthErrorMessage 是全函数：后端信封里的 message 原样返回，其余任何东西都得到兜底文案，从不抛错
   it('任意错误值：有后端 message 就返回它，否则返回兜底文案', () => {
     const config = { headers: new AxiosHeaders() } as InternalAxiosRequestConfig;
@@ -912,23 +1054,6 @@ describe('不变量：错误信息提取', () => {
 });
 
 describe('反例（不变量不成立；代码修好后这些测试会从"预期失败"变红，届时把 it.fails 改回 it）', () => {
-  // invariant [COUNTEREXAMPLE]: 前端表单校验拒绝的输入 ⊇ 后端拒绝的输入（表单放行的，后端都收）
-  // loginSchema 只有 min(1)，没有后端 LoginRequestDTO 的 max_length：超长输入过了表单才被后端 422
-  for (const field of Object.keys(loginRules)) {
-    it.fails(
-      `counterexample: ${field} 比后端上限多 1 个字符时 loginSchema 仍然放行（后端会 422）`,
-      () => {
-        const input = {
-          username: 'alice',
-          password: 'secret',
-          [field]: 'a'.repeat(loginRules[field].maxLength + 1),
-        };
-
-        expect(loginSchema.safeParse(input).success).toBe(backendAcceptsLogin(input));
-      },
-    );
-  }
-
   // invariant [COUNTEREXAMPLE; latent, depends on the provider's code format]: 授权页带回的 code 原样送到后端
   // TanStack Router 默认把查询参数按 JSON 解析：纯数字、true/false/null 等被解析成非字符串，validateSearch 把它当成"没带 code"丢掉
   for (const code of ['123456', '1e5', 'true', 'null']) {
@@ -958,46 +1083,4 @@ describe('反例（不变量不成立；代码修好后这些测试会从"预期
       },
     );
   }
-
-  // invariant [COUNTEREXAMPLE]: 可选的环境变量留空 = 没配，走默认值
-  // APP_ID 用真值判断（留空 = 不启用），而 AUTHORIZE_URL / REDIRECT_URI 用的是 `??`：留空得到空串，点按钮时 new URL('') 抛错
-  it.fails(
-    'counterexample: VITE_*_AUTHORIZE_URL 留空（.env 里写了 key 没写值）时不回落默认授权地址，点登录按钮直接抛错',
-    () => {
-      const [{ provider }] = allOAuthProviders();
-      vi.stubEnv(`VITE_${provider.toUpperCase()}_AUTHORIZE_URL`, '');
-      const assign = vi.fn<(url: string) => void>();
-      vi.stubGlobal('location', { assign });
-      const config = getConfiguredOAuthProviders().find(
-        (candidate) => candidate.provider === provider,
-      );
-
-      let thrown: unknown = null;
-      try {
-        if (config) startOAuthRedirect(config);
-      } catch (error) {
-        thrown = error;
-      }
-
-      expect(thrown).toBeNull();
-      expect(assign).toHaveBeenCalledTimes(1);
-    },
-  );
-
-  // invariant [COUNTEREXAMPLE]: 防 CSRF 的 state 随机数来自密码学安全的随机源
-  // crypto.randomUUID 只在安全上下文（https / localhost）里有；http 部署时回退到 Date.now() + Math.random()，
-  // 而那里明明还有 crypto.getRandomValues 可用
-  it.fails(
-    'counterexample: 非安全上下文（没有 crypto.randomUUID）下 state 用 Math.random 生成，没用 crypto.getRandomValues',
-    () => {
-      const [config] = allOAuthProviders();
-      const getRandomValues = vi.fn(<T extends ArrayBufferView>(array: T): T => array);
-      vi.stubGlobal('crypto', { getRandomValues });
-      vi.stubGlobal('location', { assign: () => undefined });
-
-      startOAuthRedirect(config);
-
-      expect(getRandomValues).toHaveBeenCalled();
-    },
-  );
 });

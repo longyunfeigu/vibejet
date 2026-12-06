@@ -835,15 +835,31 @@ describe('不变量', () => {
       expect(getSession()).toBe(session);
     }
   });
-});
 
-describe('反例（不变量不成立；代码修好后这些测试会从"预期失败"变红，届时把 it.fails 改回 it）', () => {
-  // invariant [COUNTEREXAMPLE; latent, no call site today]: 受保护端点的首次 401 一定触发刷新
-  // isTokenEndpoint 是子串匹配：地址任何位置出现 /auth/login 之类的片段，都被当成发 token 的端点而跳过刷新
-  for (const url of ['/auth/login-history', '/admin/auth/logins', '/documents?next=/auth/login']) {
-    it.fails(
-      `counterexample（潜在，今天没有这样的调用点）: 受保护请求 ${url} 的地址里含发 token 端点的子串，401 后不刷新、直接失败`,
-      async () => {
+  // invariant [TESTED]: 受保护端点的首次 401 一定触发刷新——发 token 的端点按整段路径认，不按子串认
+  // 域 = 每个发 token 的端点 × 三种"只是长得像"的写法（多一截、套在别的路径下、出现在查询串里）
+  it('地址里只是含有发 token 端点片段的受保护请求：401 后照常刷新并重放成功', async () => {
+    const lookalikes = fc
+      .tuple(
+        fc.constantFrom(
+          '/auth/login',
+          '/auth/register',
+          '/auth/refresh',
+          '/auth/google',
+          '/auth/oauth',
+        ),
+        fc.constantFrom<(endpoint: string, extra: string) => string>(
+          (endpoint, extra) => `${endpoint}-${extra}`,
+          (endpoint, extra) => `/${extra}${endpoint}`,
+          (endpoint, extra) => `/${extra}?next=${endpoint}`,
+          (endpoint, extra) => `${endpoint}/${extra}/${extra}`,
+        ),
+        segmentArb,
+      )
+      .map(([endpoint, shape, extra]) => shape(endpoint, extra));
+    await fc.assert(
+      fc.asyncProperty(lookalikes, async (url) => {
+        clearSession();
         const backend = new FakeBackend(immediately, () => ({ kind: 'ok' }));
         install(backend);
         setSession(backend.issue('alice', 'expired'));
@@ -852,61 +868,163 @@ describe('反例（不变量不成立；代码修好后这些测试会从"预期
         await settle();
 
         expect(request.status).toBe(200);
-      },
+        expect(backend.refreshCalls).toHaveLength(1);
+      }),
+      { seed: SEED, numRuns: 100 },
     );
+  });
+
+  for (const url of ['/auth/login-history', '/admin/auth/logins', '/documents?next=/auth/login']) {
+    it(`受保护请求 ${url}（地址里含发 token 端点的子串）：401 后照常刷新并成功`, async () => {
+      const backend = new FakeBackend(immediately, () => ({ kind: 'ok' }));
+      install(backend);
+      setSession(backend.issue('alice', 'expired'));
+
+      const request = track(url, apiClient.get(url));
+      await settle();
+
+      expect(request.status).toBe(200);
+    });
   }
 
-  // invariant [COUNTEREXAMPLE; latent, no call site today]: access token 只发给自己的后端（baseURL 所在的源）
-  // axios 默认 allowAbsoluteUrls=true：url 是绝对地址或 `//host/…` 时不拼 baseURL，请求拦截器却照样注入 Bearer
+  // invariant [TESTED]: 发 token 的端点带上查询串或片段仍然是它自己：它的 401 不触发刷新
+  it.each(['/auth/login?next=/home', '/auth/refresh#x', '/auth/oauth/feishu?from=login'])(
+    '发 token 的端点 %s：自己的 401 不触发刷新、不重放',
+    async (url) => {
+      const backend = new FakeBackend(immediately, () => ({ kind: 'ok' }));
+      install(backend);
+      const session = backend.issue('alice', 'expired');
+      setSession(session);
+
+      const request = track(url, apiClient.post(url, {}));
+      await settle();
+
+      expect(request).toMatchObject({ state: 'rejected', status: 401 });
+      expect(backend.refreshCalls).toEqual([]);
+      expect(backend.sent).toHaveLength(1);
+      expect(getSession()).toBe(session);
+    },
+  );
+
+  // invariant [TESTED]: access token 只发给自己的后端（baseURL 所在的源）
+  // apiClient 设了 allowAbsoluteUrls: false：绝对地址、`//host/…` 都只当成 baseURL 下的路径
+  /** 这个请求实际会打到哪个源（getUri 与真实 xhr/fetch adapter 用的是同一个 buildFullPath） */
+  const originOf = (config: InternalAxiosRequestConfig) =>
+    new URL(apiClient.getUri(config), window.location.href).origin;
+
   for (const url of [
     'https://uploads.example.com/bucket/key?X-Amz-Signature=abc',
     '//uploads.example.com/key',
   ]) {
-    it.fails(
-      `counterexample（潜在，今天没有这样的调用点）: apiClient 收到别的源的地址 ${url} 时，照样带上 Bearer access token`,
-      async () => {
-        setSession({ accessToken: 'alice.access', refreshToken: 'alice.refresh' });
-        const leakedTo: string[] = [];
+    it(`apiClient 收到别的源的地址 ${url}：请求不会带着 Bearer 发到那个源`, async () => {
+      setSession({ accessToken: 'alice.access', refreshToken: 'alice.refresh' });
+      const leakedTo: string[] = [];
+      apiClient.defaults.adapter = async (config) => {
+        const origin = originOf(config);
+        if (origin !== window.location.origin && headerOf(config, 'Authorization')) {
+          leakedTo.push(origin);
+        }
+        return { data: null, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config };
+      };
+
+      await apiClient.get(url);
+
+      expect(leakedTo).toEqual([]);
+    });
+  }
+
+  it('任意别的源的地址（绝对地址或 `//host/…`）× 任意方法：请求只会发到自己的后端', async () => {
+    const foreignUrlArb = fc
+      .tuple(fc.webUrl({ withQueryParameters: true }), fc.boolean())
+      .map(([url, protocolRelative]) => (protocolRelative ? url.replace(/^https?:/, '') : url));
+    await fc.assert(
+      fc.asyncProperty(sessionArb, methodArb, foreignUrlArb, async (session, method, url) => {
+        setSession(session);
+        const origins: string[] = [];
         apiClient.defaults.adapter = async (config) => {
-          // getUri 与真实 xhr/fetch adapter 用的是同一个 buildFullPath
-          const target = new URL(apiClient.getUri(config), window.location.href);
-          if (target.origin !== window.location.origin && headerOf(config, 'Authorization')) {
-            leakedTo.push(target.origin);
-          }
+          origins.push(originOf(config));
           return { data: null, status: 200, statusText: 'OK', headers: new AxiosHeaders(), config };
         };
 
-        await apiClient.get(url);
+        await apiClient.request({ method, url });
 
-        expect(leakedTo).toEqual([]);
-      },
+        expect(origins).toEqual([window.location.origin]);
+      }),
+      { seed: SEED, numRuns: 100 },
     );
-  }
+  });
 
-  // invariant [COUNTEREXAMPLE; deliberate, pinned by src/lib/apiClient.test.ts "换账号后才到的旧会话 401：不加入旧刷新、不清新会话，用新 token 重放"]: 请求只会以发出它的那个账号的身份被重放
-  // 这是今天有意为之的行为（apiClient.ts 的注释写明"或换了账号"），不是疏漏：要不要改由 owner 决定
-  // "401 属于旧 token → 用当前 token 重放"分不清"同一账号已经刷新过"和"已经换了账号"
-  it.fails(
-    'counterexample（有意为之，被 src/lib/apiClient.test.ts 的现有测试钉住）: alice 发出的写请求在换成 bob 之后才收到 401，会带着 bob 的 token 重放（落到 bob 名下）',
-    async () => {
-      await forEveryInterleaving((defer) => {
-        clearSession();
-        const backend = new FakeBackend(defer, () => ({ kind: 'ok' }));
-        install(backend);
-        setSession(backend.issue('alice', 'expired'));
-        const bob = backend.issue('bob', 'valid');
-        track('/documents', apiClient.post('/documents', { title: 'alice 的文档' }));
-        void defer('用户登出', clearSession).then(() => defer('bob 登录', () => setSession(bob)));
-        return {
-          atEnd: () => {
-            const accounts = tokensSentTo(backend, '/documents').map((token) =>
-              accountOf(token?.slice(7)),
-            );
-            expect(accounts.filter((account) => account !== 'alice')).toEqual([]);
-          },
-          dispose: () => undefined,
-        };
-      });
-    },
-  );
+  // invariant [TESTED]: 请求只会以发出它的那次登录的身份被重放（同一次登录里刷新出来的 token 算同一身份）
+  // "401 属于旧 token → 用当前 token 重放"只在同一次登录里成立：authStore 的登录序号变了，就不重放
+  // 界：1 个带过期 token 的写请求 × 之后登出、再有人登录 × 全部事件顺序
+  it('alice 发出的写请求在换成 bob 之后才收到 401、每一种顺序：这个请求只带过 alice 的 token，bob 的会话不受影响', async () => {
+    const executions = await forEveryInterleaving((defer) => {
+      clearSession();
+      const backend = new FakeBackend(defer, () => ({ kind: 'ok' }));
+      install(backend);
+      setSession(backend.issue('alice', 'expired'));
+      const bob = backend.issue('bob', 'valid');
+      const request = track('/documents', apiClient.post('/documents', { title: 'alice 的文档' }));
+      void defer('用户登出', clearSession).then(() => defer('bob 登录', () => setSession(bob)));
+      return {
+        atEnd: () => {
+          const accounts = tokensSentTo(backend, '/documents').map((token) =>
+            accountOf(token?.slice(7)),
+          );
+          expect(accounts.filter((account) => account !== 'alice')).toEqual([]);
+          expect(request.state).not.toBe('pending');
+          expect(getSession()).toBe(bob);
+          expect(backend.refreshCalls.map((call) => accountOf(call.refreshToken))).toEqual(
+            backend.refreshCalls.length ? ['alice'] : [],
+          );
+        },
+        dispose: () => undefined,
+      };
+    });
+    expect(executions).toBeGreaterThan(3);
+  });
+
+  // 认的是"哪一次登录"，不是"哪个账号"：同一个人登出再登录，也是一次新的登录
+  it('alice 发出的写请求在她登出又重新登录之后才收到 401、每一种顺序：不会带着新登录的 token 重放', async () => {
+    await forEveryInterleaving((defer) => {
+      clearSession();
+      const backend = new FakeBackend(defer, () => ({ kind: 'ok' }));
+      install(backend);
+      setSession(backend.issue('alice', 'expired'));
+      const again = backend.issue('alice', 'valid');
+      const request = track('/documents', apiClient.post('/documents', { title: '旧登录的文档' }));
+      void defer('用户登出', clearSession).then(() =>
+        defer('alice 重新登录', () => setSession(again)),
+      );
+      return {
+        atEnd: () => {
+          expect(tokensSentTo(backend, '/documents')).not.toContain(`Bearer ${again.accessToken}`);
+          expect(request.state).not.toBe('pending');
+          expect(getSession()).toBe(again);
+        },
+        dispose: () => undefined,
+      };
+    });
+  });
+
+  // 没登录时发出的请求不属于任何一次登录：之后有人登录了，它的 401 也不会被拿去以那个人的身份重放
+  it('未登录时发出的请求在 bob 登录之后才收到 401、每一种顺序：只发过一次，不带任何 token', async () => {
+    await forEveryInterleaving((defer) => {
+      clearSession();
+      const backend = new FakeBackend(defer, () => ({ kind: 'ok' }));
+      install(backend);
+      const bob = backend.issue('bob', 'valid');
+      const request = track('/documents', apiClient.post('/documents', { title: '没登录时发的' }));
+      void defer('bob 登录', () => setSession(bob));
+      return {
+        atEnd: () => {
+          expect(tokensSentTo(backend, '/documents')).toEqual([undefined]);
+          expect(request).toMatchObject({ state: 'rejected', status: 401 });
+          expect(getSession()).toBe(bob);
+          expect(backend.refreshCalls).toEqual([]);
+        },
+        dispose: () => undefined,
+      };
+    });
+  });
 });

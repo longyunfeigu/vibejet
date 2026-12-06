@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import { Bell, LogOut, Sparkles } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
-import type { CurrentUser } from '@/features/auth';
+import { getDisplayName, type CurrentUser } from '@/features/auth';
 import { cn } from '@/lib/utils';
 
 interface AppShellProps {
@@ -19,12 +19,10 @@ const navItems = [
   { label: '设置', active: false },
 ];
 
-function getDisplayName(user: CurrentUser): string {
-  return user.fullName || user.username;
-}
-
 export function AppShell({ currentUser, children, onLogout }: AppShellProps) {
   const displayName = getDisplayName(currentUser);
+  // 头像首字按整个字符取：slice(0, 1) 按 UTF-16 码元切，会把"𠮷"、表情这类字符切成半个
+  const initial = Array.from(displayName.trim())[0]?.toUpperCase();
 
   return (
     <div className="bg-background text-foreground min-h-[100dvh]">
@@ -68,7 +66,7 @@ export function AppShell({ currentUser, children, onLogout }: AppShellProps) {
             </Button>
             <div className="border-border hidden min-w-0 items-center gap-3 border-l pl-4 sm:flex">
               <div className="bg-muted text-muted-foreground flex size-9 shrink-0 items-center justify-center rounded-full text-sm font-semibold">
-                {displayName.slice(0, 1).toUpperCase()}
+                {initial}
               </div>
               <div className="min-w-0">
                 <p className="truncate text-sm font-medium">{displayName}</p>

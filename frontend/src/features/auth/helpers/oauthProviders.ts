@@ -24,6 +24,7 @@ function defaultRedirectUri(): string {
   return `${window.location.origin}/auth/callback`;
 }
 
+// 可选项用 `||`：.env 里写了 key 没写值得到的是空串，和没配一样走默认值。
 export function getConfiguredOAuthProviders(): OAuthProviderConfig[] {
   const env = import.meta.env;
   const configs: OAuthProviderConfig[] = [];
@@ -33,8 +34,8 @@ export function getConfiguredOAuthProviders(): OAuthProviderConfig[] {
       provider: 'feishu',
       label: LABELS.feishu,
       appId: env.VITE_FEISHU_APP_ID,
-      authorizeUrl: env.VITE_FEISHU_AUTHORIZE_URL ?? DEFAULT_AUTHORIZE_URLS.feishu,
-      redirectUri: env.VITE_FEISHU_REDIRECT_URI ?? defaultRedirectUri(),
+      authorizeUrl: env.VITE_FEISHU_AUTHORIZE_URL || DEFAULT_AUTHORIZE_URLS.feishu,
+      redirectUri: env.VITE_FEISHU_REDIRECT_URI || defaultRedirectUri(),
     });
   }
   if (env.VITE_LARK_APP_ID) {
@@ -42,8 +43,8 @@ export function getConfiguredOAuthProviders(): OAuthProviderConfig[] {
       provider: 'lark',
       label: LABELS.lark,
       appId: env.VITE_LARK_APP_ID,
-      authorizeUrl: env.VITE_LARK_AUTHORIZE_URL ?? DEFAULT_AUTHORIZE_URLS.lark,
-      redirectUri: env.VITE_LARK_REDIRECT_URI ?? defaultRedirectUri(),
+      authorizeUrl: env.VITE_LARK_AUTHORIZE_URL || DEFAULT_AUTHORIZE_URLS.lark,
+      redirectUri: env.VITE_LARK_REDIRECT_URI || defaultRedirectUri(),
     });
   }
   return configs;

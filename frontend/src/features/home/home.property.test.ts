@@ -36,6 +36,8 @@ class Backend {
   /** /auth/me 的故障。null = 正常；401 = access token 过期 */
   meFault: Fault | null = null;
   meFaultMessage = '服务暂时不可用';
+  /** 故障信封里的 error.type（后端的业务异常都带，如账号停用是 UserInactive）。null = 不带 error */
+  meFaultType: string | null = null;
   /** /auth/refresh 的回应（这里只用得到各种失败） */
   refreshFault: Fault | 'not-json' = 503;
   /** 每个 /auth/me 请求带的 Authorization 头 */
@@ -62,9 +64,14 @@ class Backend {
       headers: new AxiosHeaders(),
       config,
     });
-    const refuse = (status: number, message: string) => {
+    const refuse = (status: number, message: string, errorType: string | null = null) => {
       const response = {
-        data: { code: status, message, data: null },
+        data: {
+          code: status,
+          message,
+          data: null,
+          ...(errorType !== null && { error: { type: errorType } }),
+        },
         status,
         statusText: '',
         headers: new AxiosHeaders(),
@@ -93,7 +100,7 @@ class Backend {
     this.meRequests.push(bearer);
     if (this.meFault === 'network')
       throw new AxiosError('Network Error', AxiosError.ERR_NETWORK, config);
-    if (this.meFault !== null) throw refuse(this.meFault, this.meFaultMessage);
+    if (this.meFault !== null) throw refuse(this.meFault, this.meFaultMessage, this.meFaultType);
     const account = this.accounts.find(
       (candidate) => bearer === `Bearer ${this.sessionOf(candidate).accessToken}`,
     );
@@ -368,65 +375,103 @@ describe('已修复的 bug → 属性', () => {
   });
 });
 
-describe('反例（不变量不成立；代码修好后这些测试会从"预期失败"变红，届时把 it.fails 改回 it）', () => {
+describe('不变量', () => {
   /** 以某个账号的身份打开首页，等它出结果 */
   async function homeOf(
     account: Account,
-    check: () => void,
+    check: (app: ReturnType<typeof openApp>) => void | Promise<void>,
     prepare?: (backend: Backend) => void,
   ): Promise<void> {
     const backend = new Backend([account]);
     prepare?.(backend);
     setSession(backend.sessionOf(account));
-    await withApp('/', async () => {
+    await withApp('/', async (app) => {
       await until(() => h1() !== null, '首页');
-      check();
+      await check(app);
     });
   }
 
-  // invariant [COUNTEREXAMPLE]: 显示名永不为空白
-  // 回落只判断"假值"：full_name 是 "   " 时不回落。后端注册接口对 full_name 不裁剪、不校验内容，这样的值存得进去
-  it.fails('counterexample: full_name 只有空格时页头名字是空白，没有回落到用户名', async () => {
-    const account: Account = { username: 'alice', password: 'irrelevant', fullName: '   ' };
+  /** 页头头像里的那个字：名字和邮箱那一栏左边的圆 */
+  const avatarInitial = (account: Account) =>
+    screen.getByText(emailOf(account)).parentElement?.previousElementSibling?.textContent;
 
-    await homeOf(account, () => {
-      expect(headerName(account)?.trim()).not.toBe('');
-    });
-  });
-
-  // invariant [COUNTEREXAMPLE]: 页面上不出现"半个字符"
-  // 头像首字用 displayName.slice(0, 1) 取：按 UTF-16 码元切，名字以基本平面之外的字符开头时切出半个代理对
-  it.fails(
-    'counterexample: 名字以 BMP 之外的字符开头（如姓"𠮷"、或以表情开头）时头像首字是半个代理对，显示成乱码',
-    async () => {
-      const account: Account = {
-        username: 'yoshida',
-        password: 'irrelevant',
-        fullName: '𠮷田太郎',
-      };
+  // invariant [TESTED]: 显示名永不为空白
+  // full_name 只有空白时和没填一样，回落到用户名。后端注册接口对 full_name 不裁剪、不校验内容，这样的值存得进去
+  it.each([' ', '   ', '\t', '　', '  \n'])(
+    'full_name 只有空白（%j）：页头名字、问候语、头像首字都回落到用户名',
+    async (fullName) => {
+      const account: Account = { username: 'alice', password: 'irrelevant', fullName };
 
       await homeOf(account, () => {
-        expect(document.body.textContent).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+        expect(headerName(account)?.trim()).not.toBe('');
+        expect(headerName(account)).toBe('alice');
+        expect(h1()).toBe('你好，alice');
+        expect(avatarInitial(account)).toBe('A');
       });
     },
   );
 
-  // invariant [COUNTEREXAMPLE]: "暂时不可用，请稍后重试"只用于重试有可能好的失败
-  // 账号被停用时后端对 /auth/me 明确回 403（UserInactive）；错误页只看"会话还在不在"，于是把它当成了网络抖动
-  it.fails(
-    'counterexample: 账号被停用（/auth/me 回 403）时错误页说"网络或服务暂时不可用，请稍后重试"',
-    async () => {
+  // invariant [TESTED]: 页面上不出现"半个字符"
+  // 头像首字按整个字符（码点）取，不按 UTF-16 码元切；名字前面有空格时取第一个看得见的字
+  it.each([
+    { fullName: '𠮷田太郎', initial: '𠮷' },
+    { fullName: '😀 Bob', initial: '😀' },
+    { fullName: ' bob', initial: 'B' },
+  ])(
+    '名字是"$fullName"（以 BMP 之外的字符或空格开头）：头像首字是完整的 $initial，页面上没有半个代理对',
+    async ({ fullName, initial }) => {
+      const account: Account = { username: 'yoshida', password: 'irrelevant', fullName };
+
+      await homeOf(account, () => {
+        expect(document.body.textContent).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+        expect(document.body.textContent).not.toMatch(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+        expect(avatarInitial(account)).toBe(initial);
+      });
+    },
+  );
+
+  // invariant [TESTED]: "暂时不可用，请稍后重试"只用于重试有可能好的失败
+  // 账号被停用时后端对 /auth/me 回 403、信封里 error.type 是 UserInactive：重试不会好。错误页单独说明，只给退出，不自动登出
+  it('账号被停用（/auth/me 回 403 UserInactive）：错误页说账号已停用，不说"稍后重试"、不给重试；点退出才登出', async () => {
+    const account: Account = { username: 'alice', password: 'irrelevant', fullName: null };
+    muteBoundaryLogs();
+
+    await homeOf(
+      account,
+      async (app) => {
+        expect(document.body.textContent).not.toContain('网络或服务暂时不可用');
+        expect(h1()).toBe('账号已停用');
+        expect(buttons()).toEqual(['退出登录']);
+        expect(getSession()).not.toBeNull();
+
+        click('退出登录');
+        await until(() => app.path() === '/login', '登录页');
+        expect(getSession()).toBeNull();
+      },
+      (backend) => {
+        backend.meFault = 403;
+        backend.meFaultMessage = 'User account is inactive';
+        backend.meFaultType = 'UserInactive';
+      },
+    );
+  });
+
+  // 只有后端说了"账号停用"才算：别的 403（网关拦截、别的业务错误）仍然按暂时性失败处理，给重试
+  it.each([null, 'HTTPError', 'PermissionDenied'])(
+    '/auth/me 回 403 但 error.type 是 %j：仍然显示"暂时无法加载"并给重试',
+    async (errorType) => {
       const account: Account = { username: 'alice', password: 'irrelevant', fullName: null };
       muteBoundaryLogs();
 
       await homeOf(
         account,
         () => {
-          expect(document.body.textContent).not.toContain('网络或服务暂时不可用');
+          expect(h1()).toBe('暂时无法加载');
+          expect(buttons()).toEqual(['重试', '退出登录']);
         },
         (backend) => {
           backend.meFault = 403;
-          backend.meFaultMessage = 'User account is inactive';
+          backend.meFaultType = errorType;
         },
       );
     },
