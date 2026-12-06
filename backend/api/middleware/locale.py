@@ -15,33 +15,42 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from core.i18n import set_locale
 
 
-def _pick_from_accept_language(al: str) -> str:
-    """Parse Accept-Language with q weights, return best lang tag.
+def _ranked_tags(al: str) -> list[str]:
+    """Parse Accept-Language with q weights: the tags the client accepts, best first.
+
+    Tags of equal weight keep the order they were written in; ``q=0`` means "not acceptable"
+    and is left out.
 
     Examples:
-      'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7' -> 'zh-CN'
+      'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7' -> ['zh-CN', 'zh', 'en-US', 'en']
+      'zh-CN;q=0,en' -> ['en']
     """
-    try:
-        items = []
-        for part in al.split(","):
-            p = part.strip()
-            if not p:
-                continue
-            seg = p.split(";", 1)
-            lang = seg[0].strip()
-            q = 1.0
-            if len(seg) == 2 and seg[1].strip().startswith("q="):
-                try:
-                    q = float(seg[1].strip()[2:])
-                except Exception:
-                    q = 1.0
+    items = []
+    for part in al.split(","):
+        seg = part.strip().split(";", 1)
+        lang = seg[0].strip()
+        if not lang:
+            continue
+        q = 1.0
+        if len(seg) == 2 and seg[1].strip().startswith("q="):
+            try:
+                q = float(seg[1].strip()[2:])
+            except ValueError:
+                q = 1.0
+        if q > 0:
             items.append((lang, q))
-        if not items:
-            return "en"
-        items.sort(key=lambda x: x[1], reverse=True)
-        return items[0][0]
-    except Exception:
+    items.sort(key=lambda x: x[1], reverse=True)
+    return [lang for lang, _ in items]
+
+
+def _supported(lang: str) -> str | None:
+    """Our locale for a browser tag; None when we have no catalog for that language."""
+    tag = lang.replace("_", "-").lower()
+    if tag in {"zh-cn", "zh-hans", "zh"}:
+        return "zh_Hans"
+    if tag == "en" or tag.startswith("en-"):
         return "en"
+    return None
 
 
 def _normalize(lang: str) -> str:
@@ -50,10 +59,7 @@ def _normalize(lang: str) -> str:
     Never pass the raw tag through: core.i18n caches one translator per locale string,
     so client-controlled values would grow that cache without bound.
     """
-    tag = (lang or "en").replace("_", "-").lower()
-    if tag in {"zh-cn", "zh-hans", "zh"}:
-        return "zh_Hans"
-    return "en"
+    return _supported(lang or "en") or "en"
 
 
 def _get_header(scope: Scope, name: str) -> str:
@@ -86,11 +92,16 @@ class LocaleMiddleware:
             return
 
         lang = _get_query_param(scope, "lang") or _get_header(scope, "X-Lang")
-        if not lang:
-            al = _get_header(scope, "Accept-Language")
-            lang = _pick_from_accept_language(al) if al else "en"
+        if lang:
+            locale = _normalize(lang)
+        else:
+            # 浏览器会列出一串语言：按客户端的偏好顺序取第一个我们有翻译的，而不是只看排第一的
+            # （'zh-TW,zh;q=0.9,en;q=0.8' 应该给中文，不该因为没有 zh-TW 就直接退到英文）
+            ranked = _ranked_tags(_get_header(scope, "Accept-Language"))
+            lang = ranked[0] if ranked else "en"
+            locale = next((found for found in map(_supported, ranked) if found), "en")
 
-        set_locale(_normalize(lang))
+        set_locale(locale)
 
         # 同时写入 scope.state，保留 request.state.locale 的访问语义
         state = scope.setdefault("state", {})

@@ -29,6 +29,22 @@
 - `message` 长度 1..32000 字符，超限 422（防超大文本直通 LLM/DB）。
 - 发消息会刷新会话 `updated_at`（列表按"最近活跃"排序）；只写 `updated_at` 且限未删除行，
   不覆盖并发 PATCH，也不会复活并发删除的会话（此时该次 chat → 404）。
+- `stream=true` 时客户端中途断开：回复还在生成 → Run 记为 `failed`，不存 assistant 消息；
+  回复已生成完、正在落库 → 落库照常做完，Run 记为 `completed`，回复保留（下次拉消息历史能看到）。
+  两种情况 Run 都不会停在 `running`。
+
+## Run 的 `error_message`
+
+接口返回的 Run（`GET /api/v1/conversations/{id}/runs`）不带失败原文
+（上游 LLM 的报错可能带内部网关地址、账号 ID，落库失败的异常可能带 SQL）：
+
+| Run 状态 | 接口返回的 `error_message` |
+|----------|---------------------------|
+| `completed` / `running` | `null` |
+| `failed`，客户端断开 | `stream cancelled by client` |
+| `failed`，其他原因 | `run failed, see server logs` |
+
+原文仍写在 Run 记录和服务端日志里，排障时按 `run_id` 查。
 
 ## agent-configs（同 router，无归属）
 

@@ -109,7 +109,15 @@ class TextInParser:
             )
 
         result = payload.get("result") or {}
-        markdown = result.get("markdown") or ""
+        markdown = (result.get("markdown") or "") if isinstance(result, dict) else None
+        if not isinstance(markdown, str):
+            # 业务码 200 但 result / markdown 不是约定的类型：和 200 + HTML 一样按畸形响应归因，
+            # 不让 AttributeError 冒出去变成丢了来源的 internal_error
+            raise DocumentParserError(
+                code="document.parse.textin_invalid_response",
+                message="TextIn 返回了无法解析的响应: unexpected result type",
+                details={"filename": filename},
+            )
         if not markdown.strip():
             raise DocumentParserError(
                 code="document.parse.empty_content",

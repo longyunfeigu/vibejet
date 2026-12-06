@@ -88,6 +88,9 @@ class GoogleAuthCodeExchanger:
 def _safe_error(resp: httpx.Response) -> str:
     try:
         body = resp.json()
-        return str(body.get("error") or body.get("error_description") or "")
     except ValueError:
         return ""
+    # 错误响应的正文不一定是对象（中间代理可能回 [] 或 null）：没有可读的字段就当没有
+    if not isinstance(body, dict):
+        return ""
+    return str(body.get("error") or body.get("error_description") or "")

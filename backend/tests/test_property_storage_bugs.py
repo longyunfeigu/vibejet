@@ -187,8 +187,8 @@ class AssetTable:
 
     Mirrors ``SQLAlchemyFileAssetRepository`` where the service depends on it: a row is live
     while ``deleted_at IS NULL``, every read hands out a detached copy, ``key`` is unique and
-    ``update_if_not_deleted`` is a guarded write. ``pause`` runs before each statement so the
-    interleaving explorer can preempt between statements.
+    ``update_if_not_deleted`` / ``update_if_pending`` are guarded writes. ``pause`` runs before
+    each statement so the interleaving explorer can preempt between statements.
     """
 
     def __init__(self, pause: Callable[[], Awaitable[None]] = no_pause) -> None:
@@ -276,6 +276,14 @@ class AssetTable:
             raise FileAssetNotFoundException(asset.id)
         self.rows[asset.id] = replace(asset)
         return asset
+
+    async def update_if_pending(self, asset: FileAsset) -> bool:
+        await self._pause()
+        row = self.rows.get(asset.id)
+        if row is None or row.status != "pending":
+            return False
+        self.rows[asset.id] = replace(asset)
+        return True
 
 
 class _UnitOfWork:
@@ -591,9 +599,6 @@ _PATH_FUNCTIONS = sorted(
 )
 _real_unlink = os.unlink
 READ_CHUNK = inspect.signature(LocalProvider.stream_download).parameters["chunk_size"].default
-DELETE_RACE_GAPS = frozenset(
-    {"copy", "delete", "get_metadata", "list_objects", "move", "multipart_upload_complete"}
-)  # check-then-act survivors; the invariants file keeps each as a strict-xfail counterexample
 
 
 def _tapped(original: Callable, name: str, root: str, tap: SimpleNamespace) -> Callable:
@@ -673,7 +678,7 @@ def public_async_methods(owner: type) -> list[str]:
 
 
 def listing_prefixes(key: str) -> list[str]:
-    """The object itself (exact-file path), its directory, and everything."""
+    """The object's own key, its directory, and everything."""
     return [key, f"{key.rsplit('/', 1)[0]}/", ""]
 
 
@@ -1953,8 +1958,8 @@ def _argument_sets(provider: Any, name: str, key: str, body: bytes) -> list[dict
 # whole upload buffers there. Law, checked on the real provider and a real directory for every
 # public async method (read from the class) x object there / deleted: provider code makes no
 # path-based file-system call on the loop thread and never feeds md5 more than one read chunk
-# there. Exempt: path resolution inside _safe_path (lstat/stat), which still runs on the loop
-# and is kept as a counterexample in the invariants file.
+# there. Path resolution inside _safe_path (lstat/stat) was the one call left on the loop by that
+# commit; it runs in a thread too now, so nothing is exempt.
 # real: LocalProvider on a real directory, nothing modelled; calls are observed at the os /
 # open / aiofiles entry points. Inputs: one nested key, one body one byte longer than a chunk
 async def test_local_provider_keeps_blocking_file_work_off_the_event_loop() -> None:
@@ -1967,8 +1972,7 @@ async def test_local_provider_keeps_blocking_file_work_off_the_event_loop() -> N
                     with loop_thread_audit(box) as audit:
                         await provider_call(box.provider, name, arguments)
                     label = (name, present, arguments.get("prefix"))
-                    blocking = [call for call in audit.file_calls if call[1] != "_safe_path"]
-                    assert blocking == [], label
+                    assert audit.file_calls == [], label
                     assert max(audit.hashed, default=0) <= READ_CHUNK, label
 
 
@@ -1976,16 +1980,15 @@ async def test_local_provider_keeps_blocking_file_work_off_the_event_loop() -> N
 # object deleted in between surfaced as a generic StorageError instead of NotFoundError.
 # Law: a call that races a delete of its object ends exactly as it would with the object there
 # for the whole call or deleted before it. Checked on the real provider for every public async
-# method (read from the class) except DELETE_RACE_GAPS, with the delete landing after each
-# path-based file-system call the operation makes (not between two descriptor-level steps).
+# method (read from the class), with the delete landing after each path-based file-system call
+# the operation makes (not between two descriptor-level steps).
 # real: LocalProvider on a real directory, nothing modelled. Inputs: one nested key, one body.
-# Every method is either checked here or is a strict-xfail counterexample in the invariants file
+# The six methods that kept a check-then-act gap after that commit (copy, delete, get_metadata,
+# list_objects, move, multipart_upload_complete) are fixed since and checked here like the rest
 async def test_local_calls_racing_a_delete_see_the_object_or_its_absence() -> None:
-    methods = set(public_async_methods(LocalProvider))
-    assert DELETE_RACE_GAPS <= methods
     body = b"payload"
     with local_sandbox() as box, capture_logs():
-        for name in sorted(methods - DELETE_RACE_GAPS):
+        for name in public_async_methods(LocalProvider):
             race = await delete_race_outcomes(box, name, _LOCAL_KEY, body)
             for point, seen in race.racing.items():
                 assert seen in (race.there, race.gone), (name, point, seen)

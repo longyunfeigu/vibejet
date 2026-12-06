@@ -2,8 +2,8 @@
 
 移植来源 go-kratos/kratos v3（commit dd0fb7d）：
 - ``internal/circuitbreaker/sre.go``：算法与滚动窗口计数
-- ``middleware/circuitbreaker/circuitbreaker.go``：调用侧语义（被拒也记失败；
-  只有下游自身故障记失败，其余结果都说明下游健康、记成功）
+- ``middleware/circuitbreaker/circuitbreaker.go``：调用侧语义（只有下游自身故障记失败，
+  其余结果都说明下游健康、记成功；被拒的记账见下方"有意偏差"）
 
 算法是 Google SRE《Handling Overload》的客户端自适应节流，不是经典三态熔断：
 没有"全开 + 冷却 + 半开试探"，而是按窗口内成功数在本地算拒绝概率
@@ -14,7 +14,16 @@ pybreaker / circuitbreaker）都是经典三态，没有此算法的维护实现
 与 Kratos 的有意偏差：
 - 默认窗口 120s（SRE 书的"最近两分钟"）而非 Kratos 的 3s：3s 是给高 QPS 内部 RPC 的，
   本仓库外呼（LLM、第三方 API）QPS 低、单次耗时长，3s 窗口内凑不满最小请求数，熔断永远不会触发。
-  代价：下游恢复后，窗口里的旧失败要滚出去才完全放行，最长约 120s
+  代价：下游恢复后，窗口里的旧失败要滚出去才完全放行，最长约一个窗口加一个探测间隔
+  （默认 120s + 12s）
+- 被拒只在"最近一次真实下游结果是失败"时记失败（Kratos 每次被拒都记）：Kratos 的记法在 3s
+  窗口下无所谓，在 120s 窗口、低 QPS 下，下游恢复后被拒的请求还在不断往窗口里补失败，
+  拒绝率只能按几何级数回落（实测 1 请求/秒、故障 240s 后，恢复 835s 仍在拒绝）。
+  放行的请求一旦成功，之后的拒绝就不再记账，旧失败随窗口滚出
+- 定时探测：公式判定要拒时，如果距上一次真实结果（或上一次探测）已满一个桶的时长，放行这一次。
+  窗口被失败填满时公式的放行概率只有 1/(total+1)，没有探测就要等很久才有一次请求去验证下游
+  是否恢复。间隔取一个桶（默认 12s）是判断，不是出处：桶是计数器能分辨的最小时间粒度，
+  故障期间打到下游的探测每窗口不超过 buckets 次（默认 10 次，低于 request 的 20）
 - 一个下游服务一个熔断器（Kratos 按 operation）：endpoint 常带 ID，按它建熔断器会无限增长
 - 时钟用 time.monotonic，避免系统校时让窗口跳变
 
@@ -123,25 +132,51 @@ class SREBreaker:
         self._request = max(request, 1)
         window = window if window > 0 else 120.0
         buckets = max(buckets, 1)
-        self._stat = _RollingCounter(buckets, window / buckets, clock)
+        self._clock = clock
+        self._probe_interval = window / buckets
+        self._stat = _RollingCounter(buckets, self._probe_interval, clock)
         self._random = random
         self._open = False
+        # 最近一次真实下游结果：是否失败、何时发生（放行一次探测也刷新时间）
+        self._failing = False
+        self._last_outcome_at = float("-inf")
 
     def allow(self) -> bool:
         successes, total = self._stat.summary()
         requests = self._k * successes
-        if total < self._request or total < requests:
+        # total == requests 时拒绝概率为 0，不算打开
+        if total < self._request or total <= requests:
             self._set_open(False)
             return True
         self._set_open(True)
         drop_ratio = max(0.0, (total - requests) / (total + 1))
-        return self._random() >= drop_ratio
+        if self._random() >= drop_ratio:
+            return True
+        return self._grant_probe()
 
     def mark_success(self) -> None:
+        self._failing = False
+        self._last_outcome_at = self._clock()
         self._stat.add(1)
 
     def mark_failed(self) -> None:
+        self._failing = True
+        self._last_outcome_at = self._clock()
         self._stat.add(0)
+
+    def _grant_probe(self) -> bool:
+        """公式要拒时，每个探测间隔仍放行一次，去验证下游是否已恢复。"""
+        now = self._clock()
+        if now - self._last_outcome_at < self._probe_interval:
+            return False
+        # 探测发出即计时：探测本身很慢时，这个间隔内不再放第二个
+        self._last_outcome_at = now
+        return True
+
+    def _record_rejection(self) -> None:
+        """本地拒绝的记账：下游还在失败时记失败，维持拒绝率；已有请求成功后不再记。"""
+        if self._failing:
+            self._stat.add(0)
 
     def guard(self, is_failure: Callable[[BaseException], bool]) -> "_Guard":
         """Wrap one call: reject via CircuitBreakerOpenError, then record its outcome.
@@ -171,8 +206,8 @@ class _Guard:
 
     def __enter__(self) -> None:
         if not self._breaker.allow():
-            # 被拒也记失败：持续施压让拒绝率维持，直到放行的请求重新成功（同 Kratos）
-            self._breaker.mark_failed()
+            # 下游还在失败时被拒也记失败：持续施压让拒绝率维持，直到放行的请求重新成功
+            self._breaker._record_rejection()
             raise CircuitBreakerOpenError(self._breaker.name)
 
     def __exit__(self, exc_type, exc: Optional[BaseException], tb) -> None:

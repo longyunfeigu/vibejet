@@ -47,9 +47,16 @@ this base library.
   （HTTP 处理器与 gRPC 拦截器都从这里取；新增业务码漏登记由 `tests/test_error_status_mapping.py` 拦下）。
   分类口径：参数错误→400/422；not-found 类→404；已存在→409；直传对象尚未上传（`FILE_NOT_UPLOADED (20005)`）、
   资产已确认/已删除后再要上传链接（`FILE_UPLOAD_CLOSED (20006)`）→ 409 + `FAILED_PRECONDITION`；状态前置条件不满足（未就绪/处理中等）→400 + `FAILED_PRECONDITION`；
-  上游 LLM 故障→502、超时→504；依赖能力未配置（LLM、某个 OAuth provider）→
+  上游 LLM 故障→502、超时→504；依赖能力未配置（LLM、某个 OAuth provider、文档解析器）→
   `SERVICE_UNAVAILABLE (40003)` / 503（message 不含配置项名，原因只进服务端日志）。
 - 401 响应附带 `WWW-Authenticate: Bearer` 头。
+- 路由层自己产生的 404（没有这个路径）和 405（方法不对，带 `Allow` 头）也是这个信封
+  （`error.type = "HTTPError"`，`code` 分别是 `NOT_FOUND` 和 `BUSINESS_ERROR`），不是 FastAPI 默认的 `{"detail": ...}`。
+- 没人处理的异常 → 500，同样是这个信封（`SYSTEM_ERROR`），和其他响应一样带 `X-Request-ID` 与 CORS 头
+  （在中间件栈里面生成，见 `UnhandledExceptionMiddleware`；所以 `register_exception_handlers(app)` 要在
+  `add_middleware` 之前调用）。`DEBUG=true` 时 `error.details` 里带 traceback。
+- `X-Request-ID`：每个响应都带，`error.request_id` 与它一致。客户端传来的值是 1–128 个可见 ASCII 字符就沿用，
+  否则换成服务端生成的 UUID（不因此拒绝请求）。
 - **下面这些数据库装不下的输入在入口就是 422**，不留到驱动报错变成 500
   （这是一份已覆盖的清单，不是"任何输入都不会 500"的保证）：
   - 整数（主键和 INTEGER 列在 PostgreSQL 上是 32 位）：路径里的资源 id、`file_asset_id` 过滤参数、
@@ -86,6 +93,8 @@ this base library.
 - 幂等：基座提供 `IdempotencyService`（Redis / Noop），路由经 `idempotency_for(scope)` 取 `IdempotencyContext`。
   通用语义：`Idempotency-Key` 按**认证用户 id** 隔离（不同用户同 key 互不影响；换 token 重试仍是同一 subject），
   因此幂等端点必须认证；被保护操作失败时释放执行锁，同 key 重试会重新执行并拿到真实错误。
+  同一用户同 key 的并发请求里，被保护操作至多成功执行一次（拿到执行锁后会再读一次已存结果，读到就回放）；
+  前提是操作在执行锁 TTL（`idempotency.lock_ttl_seconds`，默认 30s）内完成、幂等 store 可用——store 故障时放行执行、不去重。
   Endpoint-specific idempotency semantics belong in that endpoint's API contract.
 
 ## 模块索引

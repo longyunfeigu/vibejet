@@ -43,12 +43,14 @@ def _operations() -> set[tuple[str, str]]:
     }
 
 
-def _settings_groups() -> list[str]:
-    return [
-        name
-        for name, field in Settings.model_fields.items()
-        if isinstance(field.annotation, type) and issubclass(field.annotation, BaseModel)
-    ]
+def _settings_groups(model: type[BaseModel] = Settings, prefix: str = "") -> list[str]:
+    """Env prefix of every settings group, groups inside groups included (GRPC, GRPC__TLS)."""
+    found = []
+    for name, field in model.model_fields.items():
+        if isinstance(field.annotation, type) and issubclass(field.annotation, BaseModel):
+            path = f"{prefix}{name.upper()}"
+            found += [path, *_settings_groups(field.annotation, f"{path}__")]
+    return found
 
 
 def _load_settings(tmp_path: Path, env_text: str) -> Settings:
@@ -106,26 +108,28 @@ def test_unknown_top_level_key_fails_fast(tmp_path: Path, name: str) -> None:
         _load_settings(tmp_path, f"SECRET_KEY={SECRET}\n{name}=1\n")
 
 
-# invariant [COUNTEREXAMPLE]: Settings promises "fail fast for unknown keys in .env" (comment on
-# model_config), but that only covers top-level keys
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: a misspelt nested key such as DATABASE__POOL_SIZEE=5 is silently "
-    "ignored in every settings group, because the nested models do not forbid extra fields",
-)
-def test_unknown_nested_key_fails_fast_in_every_group(tmp_path: Path) -> None:
+# invariant [TESTED; every group Settings declares, groups inside groups included, one unknown
+# key each, set in .env and set in the process environment]: a key that is not a field of its
+# group fails at startup and the error names it, as the comment on model_config promises for
+# .env ("fail fast for unknown keys"). A misspelt DATABASE__POOL_SIZEE=5 used to be dropped
+# silently, leaving the default in force.
+@pytest.mark.parametrize("source", ["dotenv", "environ"])
+def test_unknown_nested_key_fails_fast_in_every_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
     groups = _settings_groups()
-    assert groups
+    assert "GRPC__TLS" in groups and len(groups) >= 13
 
-    silently_accepted = []
     for group in groups:
-        try:
-            _load_settings(tmp_path, f"SECRET_KEY={SECRET}\n{group.upper()}__NOT_A_FIELD=1\n")
-        except ValueError:
-            continue
-        silently_accepted.append(group)
-    assert silently_accepted == []
+        key = f"{group}__NOT_A_FIELD"
+        with monkeypatch.context() as environment:
+            env_text = f"SECRET_KEY={SECRET}\n"
+            if source == "dotenv":
+                env_text += f"{key}=1\n"
+            else:
+                environment.setenv(key, "1")
+            with pytest.raises(ValueError, match=re.escape(key.lower().replace("__", "."))):
+                _load_settings(tmp_path, env_text)
 
 
 def _documented_endpoints() -> set[tuple[str, str]]:

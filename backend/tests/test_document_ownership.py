@@ -63,6 +63,11 @@ class _FakeDocumentRepo:
         self._items[doc.id] = doc
         return doc
 
+    async def update_if_unchanged(self, doc: Document, *, seen_status, seen_updated_at) -> bool:
+        # 单线程 fake：读出的就是存着的那个对象，读写之间没有别人能改它
+        await self.update(doc)
+        return True
+
 
 class _FakeUoW:
     def __init__(self, repo: _FakeDocumentRepo):

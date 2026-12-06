@@ -84,6 +84,14 @@ def _invoke(
         return HandleResult.RETRY, e
 
 
+class _HandlerExit(Exception):
+    """A handler raised SystemExit or KeyboardInterrupt; start() re-raises it to its caller."""
+
+    def __init__(self, request: BaseException) -> None:
+        super().__init__(repr(request))
+        self.request = request
+
+
 def _read_outcome(future: asyncio.Future[Any]) -> None:
     """Read a finished future's error so asyncio does not log it as never retrieved."""
     if not future.cancelled():
@@ -191,6 +199,9 @@ class AiokafkaConsumer(Consumer):
         self._run_future = self._loop.submit(self._run(handler))
         try:
             self._run_future.result()
+        except _HandlerExit as stopped:
+            # the consume loop has shut down cleanly; the exit request now reaches the caller
+            raise stopped.request from None
         finally:
             # nothing else runs on the loop or the handler thread once the consume loop is over
             self._loop.stop()
@@ -431,10 +442,19 @@ class AiokafkaConsumer(Consumer):
         (the metrics middleware keeps its start time in a ContextVar). The handler runs in
         a copy of that context: it sees what before_handle set, but what it sets itself
         stays in the copy.
+
+        SystemExit / KeyboardInterrupt from the handler must not travel through the task as
+        they are: asyncio re-raises them out of the event loop, the loop thread dies and
+        start() would wait forever for a result nobody can deliver any more.
         """
         context = contextvars.copy_context()
         future = self._handlers.submit(context.run, _invoke, handler, env)
-        outcome: Tuple[HandleResult, Optional[BaseException]] = await asyncio.wrap_future(future)
+        try:
+            outcome: Tuple[HandleResult, Optional[BaseException]] = await asyncio.wrap_future(
+                future
+            )
+        except (SystemExit, KeyboardInterrupt) as request:
+            raise _HandlerExit(request) from request
         return outcome
 
     async def _settle(

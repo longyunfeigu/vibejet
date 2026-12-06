@@ -639,6 +639,8 @@ class _Seed:
         return ids | {
             "at": utcnow(),
             "claimed_at": utcnow(),
+            "seen_status": self.document.status,
+            "seen_updated_at": self.document.updated_at,
             "name": self.config.name,
             "key": self.asset.key,
             "username": self.user.username,

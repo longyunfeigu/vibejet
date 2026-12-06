@@ -85,7 +85,7 @@ class Document(BaseEntity[int]):
         self._touch()
 
     def reset_for_reparse(self, *, parsing_stale_after_seconds: Optional[int] = None) -> None:
-        """ready/failed/pending → pending（清空旧产物）。
+        """ready/failed/pending → pending（清空上一轮的全部产物：正文、错误、解析器名、元数据）。
 
         parsing 中默认禁止；但若提供 ``parsing_stale_after_seconds`` 且距上次更新
         已超过该阈值，视为孤儿任务（如进程重启导致），允许强制重置恢复。
@@ -94,8 +94,12 @@ class Document(BaseEntity[int]):
             raise DocumentAlreadyProcessingException(self.id)
         self.status = "pending"
         self.content_md = None
+        # parser / metadata 只由解析结果写入，属于上一轮；不清的话 pending 文档会报上一轮的
+        # 字数页数，下一轮 mark_ready 还会把旧键并进新元数据
+        self.parser = None
         self.error_code = None
         self.error_message = None
+        self.metadata = {}
         self._touch()
 
     def _is_parsing_stale(self, stale_after_seconds: Optional[int]) -> bool:

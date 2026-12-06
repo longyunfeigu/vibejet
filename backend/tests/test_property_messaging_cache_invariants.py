@@ -33,6 +33,7 @@ import itertools
 import json
 import math
 import random
+import re
 import ssl
 import threading
 import warnings
@@ -45,7 +46,7 @@ from urllib.parse import quote
 
 import httpx
 import pytest
-from hypothesis import assume, given
+from hypothesis import assume, example, given
 from hypothesis import settings as hyp_settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, rule
@@ -431,25 +432,39 @@ def _start_on_a_thread(sim: Sim, consumer: Any, wait_s: float) -> tuple[bool, li
     return hung, outcome
 
 
-# invariant [COUNTEREXAMPLE; latent, no in-repo consumer]: start() ends once its consume loop is
-# over, however a handler ends
+# invariant [TESTED]: start() ends once its consume loop is over, however a handler ends
 @needs_kafka
-@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample; latent, no in-repo consumer: a handler that raises SystemExit kills"
-    " the consumer's loop thread; the clients are closed but start() blocks forever",
-)
 def test_start_ends_when_a_handler_raises_system_exit() -> None:
     sim = Sim(Scenario(partitions=((Plan("exit"),),)))
     consumer = build_consumer(sim)
 
     hung, outcome = _start_on_a_thread(sim, consumer, wait_s=0.4)
 
-    # the loop did close its clients on the way out; only the caller of start() is never told
     check_clients(sim)
     assert not hung, outcome
+
+
+# invariant [TESTED]: a handler that raises SystemExit or KeyboardInterrupt ends start() with
+# that very exception, raised to the caller of start() after the clients are closed; the
+# record it was handling is not committed, so it is delivered again
+@needs_kafka
+def test_an_exit_request_from_a_handler_reaches_the_caller_of_start() -> None:
+    for request in (SystemExit(3), KeyboardInterrupt()):
+
+        def decide(sim: Sim, env: Envelope, request: BaseException = request) -> Any:
+            raise request
+
+        sim = Sim(Scenario(partitions=((Plan(), Plan()),)), decide)
+        consumer = build_consumer(sim)
+
+        hung, outcome = _start_on_a_thread(sim, consumer, wait_s=2.0)
+
+        assert not hung
+        assert outcome == [request]
+        check_clients(sim)
+        # the loop stopped at that record: the one behind it was never handled
+        assert [seen.key for seen in sim.handled] == [b"orders/0/0"] and sim.produced == []
+        assert sim.committed.get(aiokafka.TopicPartition(TOPIC, 0), 0) == 0
 
 
 # invariant [COUNTEREXAMPLE; deliberate, pinned by
@@ -526,34 +541,61 @@ def test_retry_chain_visits_each_layer_in_order_then_the_dlq(
         assert policy.analyze_topic(decision.next_topic) == (main, index)
 
 
-# invariant [COUNTEREXAMPLE; latent, no in-repo consumer]: every retry-layer setting the config
-# builder accepts ends in the DLQ
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample; latent, no in-repo consumer: KAFKA__RETRY_LAYERS='retry:1000,"
-    "retry:5000' is accepted, and a failing message then cycles on orders.retry forever instead"
-    " of reaching the DLQ",
+def _shadowed(suffixes: list[str]) -> bool:
+    """True when a topic of a later retry step also ends in an earlier step's suffix."""
+    return any(
+        ("." + later).endswith("." + earlier)
+        for earlier, later in itertools.combinations(suffixes, 2)
+    )
+
+
+# invariant [TESTED]: every retry-layer setting the config builder accepts ends in the DLQ: from
+# the main topic the chain visits each layer once, in order, and then the DLQ. The builder
+# refuses a setting exactly when a later step's topic would be taken for an earlier step
+@hyp_settings(max_examples=150)
+@example(layers=[("retry", 1000), ("retry", 5000)], dlq="dlq")
+@example(layers=[("retry", 1000), ("slow.retry", 5000)], dlq="dlq")
+@example(layers=[("slow.retry", 1000), ("retry", 5000)], dlq="dlq")
+@example(layers=[("retry", 1000)], dlq="retry")
+@given(
+    layers=st.lists(st.tuples(SUFFIX, st.integers(0, 10**7)), min_size=1, max_size=4),
+    dlq=SUFFIX,
 )
-def test_every_accepted_retry_layer_setting_ends_in_the_dlq() -> None:
-    for raw in ("retry:1000,retry:5000", "retry:1000,slow.retry:5000"):
-        config = messaging_config_from_settings(KafkaSettings(retry_layers=raw))
+def test_every_accepted_retry_layer_setting_ends_in_the_dlq(
+    layers: list[tuple[str, int]], dlq: str
+) -> None:
+    raw = ",".join(f"{suffix}:{delay}" for suffix, delay in layers)
+    suffixes = [suffix for suffix, _ in layers] + [dlq]
+    settings = KafkaSettings(retry_layers=raw, retry_dlq_suffix=dlq)
 
-        decisions = _walk(RetryPolicy(config.retry), TOPIC, hops=len(config.retry.layers) + 1)
+    if _shadowed(suffixes):
+        with pytest.raises(ValueError, match="cannot be told apart"):
+            messaging_config_from_settings(settings)
+        return
+    config = messaging_config_from_settings(settings)
 
-        assert decisions[-1].is_dlq, raw
+    decisions = _walk(RetryPolicy(config.retry), TOPIC, hops=len(config.retry.layers) + 1)
+
+    assert decisions[-1].is_dlq, raw
+    assert [d.next_topic for d in decisions] == [f"{TOPIC}.{suffix}" for suffix in suffixes]
 
 
-# invariant [COUNTEREXAMPLE; latent, env settings cannot produce an empty layer list]: a retry
-# config without layers dead-letters a failed record at once
+# invariant [TESTED]: the two settings that used to cycle on a retry topic for ever (the same
+# suffix twice, and a suffix that ends in an earlier one) are refused when the config is built,
+# and the error names the suffixes
+def test_retry_layers_that_cannot_be_told_apart_are_refused() -> None:
+    for raw, named in (
+        ("retry:1000,retry:5000", ("'.retry'", "'.retry'")),
+        ("retry:1000,slow.retry:5000", ("'.slow.retry'", "'.retry'")),
+    ):
+        with pytest.raises(ValueError) as refused:
+            messaging_config_from_settings(KafkaSettings(retry_layers=raw))
+
+        assert all(name in str(refused.value) for name in named), raw
+
+
+# invariant [TESTED]: a retry config without layers dead-letters a failed record at once
 @needs_kafka
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample; latent, env settings cannot produce an empty layer list: with"
-    " RetryConfig(layers=[]) the first RETRY raises IndexError out of start() and the consumer"
-    " stops",
-)
 def test_a_retry_config_without_layers_dead_letters_at_once() -> None:
     no_layers = RetryConfig(layers=[], dlq_suffix="dlq")
 
@@ -665,18 +707,14 @@ def test_json_serializer_is_lossless_or_refuses(document: Any) -> None:
     assert json.loads(data.decode("utf-8")) == document
 
 
-# invariant [COUNTEREXAMPLE; latent, no in-repo publisher]: what the serializer emits is standard
-# JSON (RFC 8259)
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample; latent, no in-repo publisher: dumps(float('nan')) emits the bare"
-    " token NaN, which is not JSON; consumers written in other languages reject the record",
-)
+NOT_JSON_NUMBERS = (math.nan, math.inf, -math.inf)
+
+
+# invariant [TESTED]: what the serializer emits is standard JSON (RFC 8259)
 def test_json_serializer_never_emits_non_standard_json() -> None:
     serializer = JsonSerializer()
     non_standard: list[str] = []
-    for value in (math.nan, math.inf, -math.inf, {"score": math.nan}):
+    for value in NOT_JSON_NUMBERS + ({"score": math.nan},):
         try:
             data = serializer.dumps(value)
         except SerializationError:
@@ -685,6 +723,18 @@ def test_json_serializer_never_emits_non_standard_json() -> None:
         json.loads(data, parse_constant=non_standard.append)
 
     assert non_standard == []
+
+
+# invariant [TESTED]: a number JSON cannot carry (NaN, Infinity) is refused with
+# SerializationError wherever it sits in the document, never emitted and never another error
+@hyp_settings(max_examples=60)
+@given(document=JSON_DOCUMENTS, number=st.sampled_from(NOT_JSON_NUMBERS))
+def test_json_serializer_refuses_numbers_json_cannot_carry(document: Any, number: float) -> None:
+    serializer = JsonSerializer()
+
+    for value in (number, [document, number], {"nested": {"score": number}, "rest": document}):
+        with pytest.raises(SerializationError):
+            serializer.dumps(value)
 
 
 # --------------------------------------------------------------------------------------
@@ -885,16 +935,8 @@ async def test_numbers_lists_and_dicts_round_trip_through_the_cache(value: Any, 
 SCALARS = (False, True, "123", "null", "true", " 1", "[]", "1e3")
 
 
-# invariant [COUNTEREXAMPLE; latent, no in-repo caller of cache_aside and the repo caches only
-# dicts today]: a cached value reads back as written, so cache_aside answers the same from a
-# warm cache as from the data source
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample; latent, the repo caches only dicts today: set(k, False) reads back"
-    " as the truthy string 'False' (bools are stored with str()), and strings that look like"
-    " JSON come back parsed ('123' -> 123)",
-)
+# invariant [TESTED]: a cached value reads back as written, so cache_aside answers the same from
+# a warm cache as from the data source
 async def test_cache_aside_answers_the_same_warm_as_cold() -> None:
     patterns = CachePatterns(_memory_client())
     mismatches = []
@@ -911,15 +953,53 @@ async def test_cache_aside_answers_the_same_warm_as_cold() -> None:
     assert mismatches == []
 
 
-# invariant [COUNTEREXAMPLE; unverified on real Redis; latent, no in-repo caller of keepttl]:
-# set() never sends Redis two expiry options at once
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample; unverified on real Redis; latent, no in-repo caller of keepttl:"
-    " set(k, v, keepttl=True) also sends EX <default_ttl>; the Redis documentation says the"
-    " server rejects KEEPTTL combined with EX as a syntax error (not checked against a server)",
+# invariant [TESTED]: a string or a bool reads back from the cache as the same value of the same
+# type, also when the string is itself a JSON document ("123", "null", '{"a": 1}', "NaN")
+@hyp_settings(max_examples=150)
+@given(
+    value=st.booleans()
+    | st.text(max_size=8)
+    | JSON_VALUES.map(json.dumps)
+    | st.sampled_from(SCALARS + ("NaN", "Infinity", '"quoted"', "[" * 2000)),
+    key=st.text(max_size=6),
 )
+async def test_strings_and_booleans_round_trip_through_the_cache(value: Any, key: str) -> None:
+    client = _memory_client()
+
+    assert await client.set(key, value) is True
+    read = await client.get(key, default="missing")
+
+    assert (type(read), read) == (type(value), value)
+
+
+# invariant [TESTED]: what Redis holds for a number, or for text that is not a JSON document, is
+# the same plain text as before the round-trip fix (values written earlier stay readable, and
+# other readers of these keys see no change). Two encodings did change: text that parses as
+# JSON gains JSON quotes, and a bool is stored as true / false
+async def test_numbers_and_plain_text_are_stored_as_plain_text() -> None:
+    redis = _MemoryRedis()
+    client = _memory_client(redis=redis)
+    stored = {}
+    for value in (5, -1.5, "hello", "a b", "", "{not json", "123", "null", True):
+        await client.set("k", value)
+        stored[repr(value)] = redis.data["ns:k"]
+
+    assert stored == {
+        "5": "5",
+        "-1.5": "-1.5",
+        "'hello'": "hello",
+        "'a b'": "a b",
+        "''": "",
+        "'{not json'": "{not json",
+        "'123'": '"123"',
+        "'null'": '"null"',
+        "True": "true",
+    }
+
+
+# invariant [TESTED; that a server rejects KEEPTTL together with EX is from the Redis
+# documentation, not checked against a server]: set() never adds an expiry of its own to
+# KEEPTTL; without KEEPTTL the default TTL is still sent
 async def test_set_keepttl_does_not_also_send_an_expiry() -> None:
     redis = _MemoryRedis()
 
@@ -929,16 +1009,14 @@ async def test_set_keepttl_does_not_also_send_an_expiry() -> None:
     [options] = redis.set_options
     assert options["keepttl"] is True and options["ex"] is None
 
+    with mock.patch.object(redis_mod.settings.redis, "default_ttl", 300):
+        await _memory_client(redis=redis).set("k", "v")
+        await _memory_client(redis=redis).set("k", "v", ttl=60)
 
-# invariant [COUNTEREXAMPLE; latent, no in-repo caller of subscribe()/psubscribe()]: every public
-# method reports an outage as CacheUnavailableError
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample; latent, no in-repo caller of subscribe()/psubscribe(): both raise"
-    " the raw redis ConnectionError: their cleanup unsubscribes on the dead connection, fails"
-    " again and replaces the typed error",
-)
+    assert [(o["keepttl"], o["ex"]) for o in redis.set_options[1:]] == [(False, 300), (False, 60)]
+
+
+# invariant [TESTED]: every public method reports an outage as CacheUnavailableError
 async def test_pubsub_generators_report_an_outage_as_cache_unavailable() -> None:
     generators = ("subscribe", "psubscribe")
     surfaced: dict[str, Any] = {}
@@ -953,6 +1031,63 @@ async def test_pubsub_generators_report_an_outage_as_cache_unavailable() -> None
                 surfaced[name] = type(exc)
 
     assert surfaced == dict.fromkeys(generators, CacheUnavailableError)
+
+
+class _LosingPubSub:
+    """A pubsub that delivers one message and then loses its connection, cleanup included."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.names: list[tuple[str, ...]] = []
+
+    async def subscribe(self, *names: str) -> None:
+        self.calls.append("subscribe")
+        self.names.append(names)
+
+    async def psubscribe(self, *names: str) -> None:
+        self.calls.append("psubscribe")
+        self.names.append(names)
+
+    async def listen(self) -> AsyncIterator[dict[str, Any]]:
+        yield {"type": "message", "channel": "ns:events", "data": "1", "pattern": None}
+        raise RedisConnectionError("connection lost")
+
+    async def unsubscribe(self, *names: str) -> None:
+        self.calls.append("unsubscribe")
+        raise RedisConnectionError("connection lost")
+
+    async def punsubscribe(self, *names: str) -> None:
+        self.calls.append("punsubscribe")
+        raise RedisConnectionError("connection lost")
+
+    async def close(self) -> None:
+        self.calls.append("close")
+
+
+# invariant [TESTED]: when the connection is lost while a subscriber listens, the subscriber
+# gets CacheUnavailableError after the messages that did arrive, and the pubsub is closed even
+# though unsubscribing fails; a subscriber that stops by itself is not handed the cleanup's
+# connection error
+async def test_pubsub_cleanup_on_a_lost_connection_closes_and_keeps_the_typed_error() -> None:
+    for name, undo in (("subscribe", "unsubscribe"), ("psubscribe", "punsubscribe")):
+        pubsub = _LosingPubSub()
+        backend: Any = SimpleNamespace(pubsub=lambda pubsub=pubsub: pubsub)
+        client = RedisClient(backend, namespace="ns", enable_logging=False)
+        received = []
+
+        with pytest.raises(CacheUnavailableError):
+            async for message in getattr(client, name)("events"):
+                received.append((message["channel"], message["data"]))
+
+        assert received == [("events", 1)]
+        assert pubsub.calls == [name, undo, "close"]
+
+        pubsub.calls.clear()
+        leaving = getattr(client, name)("events")
+        assert (await leaving.__anext__())["data"] == 1
+        await leaving.aclose()
+
+        assert pubsub.calls == [name, undo, "close"]
 
 
 NAMESPACES = st.text("abcdefghijklmnopqrstuvwxyz0123456789_-", min_size=1, max_size=6)
@@ -973,6 +1108,110 @@ async def test_colon_free_namespaces_never_share_a_key(
 
     assert await theirs.get(other_key) is None
     assert await mine.get(other_key) == (1 if other_key == key else None)
+
+
+def _glob_class(members: str) -> str:
+    """The inside of a Redis glob ``[...]`` as the inside of a regex character class."""
+    out, index = [], 0
+    while index < len(members):
+        if members[index] == "\\" and index + 1 < len(members):
+            out.append(re.escape(members[index + 1]))
+            index += 2
+        elif index + 2 < len(members) and members[index + 1] == "-":
+            low, high = sorted((members[index], members[index + 2]))
+            out.append(f"{re.escape(low)}-{re.escape(high)}")
+            index += 3
+        else:
+            out.append(re.escape(members[index]))
+            index += 1
+    return "".join(out)
+
+
+def _redis_glob(pattern: str) -> re.Pattern[str]:
+    """A Redis glob as a regex, after the rules in the KEYS documentation: ``*``, ``?``,
+    ``[abc]``, ``[^a]``, ``[a-z]``, and a backslash that makes the next character literal."""
+    out, index = [], 0
+    while index < len(pattern):
+        char = pattern[index]
+        index += 1
+        if char == "*":
+            out.append(".*")
+        elif char == "?":
+            out.append(".")
+        elif char == "\\" and index < len(pattern):
+            out.append(re.escape(pattern[index]))
+            index += 1
+        elif char == "[":
+            end = index
+            while end < len(pattern) and pattern[end] != "]":
+                end += 2 if pattern[end] == "\\" else 1
+            negate = pattern.startswith("^", index)
+            members = _glob_class(pattern[index + negate : end])
+            if members:
+                out.append(f"[{'^' if negate else ''}{members}]")
+            else:
+                out.append("." if negate else "(?!)")
+            index = end + 1
+        else:
+            out.append(re.escape(char))
+    return re.compile("".join(out), re.DOTALL)
+
+
+class _GlobRedis(_MemoryRedis):
+    """A _MemoryRedis whose SCAN MATCH follows Redis's glob rules instead of fnmatch's."""
+
+    async def scan(self, cursor: int = 0, match: str = "*", count: int = 10) -> Any:
+        return 0, [key for key in self.data if _redis_glob(match).fullmatch(key)]
+
+    async def scan_iter(self, match: str = "*") -> AsyncIterator[str]:
+        for key in list(self.data):
+            if _redis_glob(match).fullmatch(key):
+                yield key
+
+
+GLOB_NAMESPACES = st.text("ab1*?[]^-\\", min_size=1, max_size=4)
+
+
+# invariant [TESTED; against a stand-in that follows the glob rules of the KEYS documentation,
+# unverified on real Redis]: keys() and clear_namespace() take the namespace as literal text:
+# whatever glob characters two colon-free namespaces contain, neither lists nor clears the
+# other's keys, and each lists and clears its own
+@hyp_settings(max_examples=150)
+@example(one="tenant[1]", other="tenant1", key="k")
+@example(one="a*", other="ab", key="k")
+@example(one="a?", other="ab", key="k")
+@example(one="[^b]", other="a", key="k")
+@example(one="a\\", other="a", key="k")
+@given(one=GLOB_NAMESPACES, other=GLOB_NAMESPACES, key=st.text("ab*?[]\\:", max_size=5))
+async def test_glob_characters_in_a_namespace_match_only_themselves(
+    one: str, other: str, key: str
+) -> None:
+    assume(one != other)
+    redis = _GlobRedis()
+    mine, theirs = _memory_client(one, redis), _memory_client(other, redis)
+    await theirs.set(key, 1)
+
+    with captured_events(redis_mod):
+        assert await mine.keys() == []
+        assert await mine.clear_namespace() == 0
+        assert await theirs.keys() == [key]
+        assert await theirs.clear_namespace() == 1
+    assert redis.data == {}
+
+
+# invariant [TESTED]: a pattern subscription takes the namespace as literal text too, and a
+# plain subscription sends the channel name as it is
+async def test_psubscribe_escapes_the_namespace_but_not_the_pattern() -> None:
+    pubsub = _LosingPubSub()
+    backend: Any = SimpleNamespace(pubsub=lambda: pubsub)
+    client = RedisClient(backend, namespace="tenant[1]", enable_logging=False)
+
+    for name in ("psubscribe", "subscribe"):
+        listening = getattr(client, name)("events.*")
+        await listening.__anext__()
+        await listening.aclose()
+
+    assert pubsub.names == [("tenant\\[1\\]:events.*",), ("tenant[1]:events.*",)]
 
 
 # invariant [COUNTEREXAMPLE; the keys()/clear_namespace() half is unverified on real Redis;
@@ -1019,15 +1258,7 @@ async def test_leaving_a_lock_whose_release_failed_raises() -> None:
     assert raised is not None
 
 
-# invariant [COUNTEREXAMPLE; latent, no in-repo caller of create_redis_client()]: a Redis factory
-# whose startup ping fails leaves no pool behind
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample; latent, no in-repo caller of create_redis_client(): it does not"
-    " close the pool it just created when the ping fails (init_redis_client was fixed for this"
-    " in 5915e48; this sibling was not)",
-)
+# invariant [TESTED]: a Redis factory whose startup ping fails leaves no pool behind
 async def test_create_redis_client_closes_its_pool_when_the_ping_fails() -> None:
     pool = _PingClient(RedisConnectionError("refused"))
     redis_settings = SimpleNamespace(url="redis://cache.internal:6379/0", max_connections=10)
@@ -1097,10 +1328,14 @@ def _guarded_call(breaker: SREBreaker, outcome: str) -> str:
     return outcome
 
 
-# invariant [TESTED]: the breaker counts every finished call exactly once (a rejection and a
-# downstream error as failures, a caller-side error as a success, a cancelled call not at all)
-# and never rejects while the window is short of `request` calls or holds no failure
+# invariant [TESTED]: the breaker counts every finished call exactly once (a downstream error as
+# a failure, a caller-side error as a success, a cancelled call not at all), counts a rejection
+# as a failure exactly while the latest call that reached the downstream failed, and never
+# rejects while the window is short of `request` calls or holds no failure
 @hyp_settings(max_examples=80)
+@example(
+    calls=[("downstream", 0.0), ("caller", 1.0), ("caller", 0.0)], request=1, failure_ratio=0.1
+)
 @given(
     calls=st.lists(
         st.tuples(st.sampled_from(sorted(CALL_ERRORS) + ["ok"]), st.floats(0, 1)), max_size=60
@@ -1121,6 +1356,7 @@ def test_breaker_counts_every_call_once_and_spares_a_healthy_downstream(
         random=lambda: draw["value"],
     )
     successes = total = 0
+    failing = False
     with captured_events(breaker_module):
         for outcome, value in calls:
             draw["value"] = value
@@ -1130,8 +1366,11 @@ def test_breaker_counts_every_call_once_and_spares_a_healthy_downstream(
 
             if result == "rejected":
                 assert not healthy
-            successes += result in ("ok", "caller")
-            total += result in ("ok", "caller", "downstream", "rejected")
+                total += failing
+            elif result in ("ok", "caller", "downstream"):
+                failing = result == "downstream"
+                successes += not failing
+                total += 1
             assert breaker._stat.summary() == (successes, total)
 
 
@@ -1212,32 +1451,33 @@ def test_rolling_counter_touches_its_buckets_only_under_the_lock() -> None:
     assert not any(unguarded.values()), unguarded
 
 
-def _last_rejection_after_recovery(seed: int, outage_s: float = 240.0) -> float:
-    """One request per second through a default breaker whose downstream fails for
-    ``outage_s`` and is healthy afterwards; returns how long after the recovery the breaker
-    last rejected a call (0.0: it never did)."""
+def _last_rejection_after_recovery(
+    seed: int, outage_s: float = 240.0, rate: float = 1.0, start: float = 0.0
+) -> float:
+    """``rate`` requests per second (from time ``start``) through a default breaker whose
+    downstream fails for ``outage_s`` and is healthy afterwards; returns how long after the
+    recovery the breaker last rejected a call (0.0: it never did)."""
     clock = _Clock()
+    clock.now = start
+    recovery = start + outage_s
     breaker = SREBreaker("recovering", clock=clock, random=random.Random(seed).random)
     last = 0.0
     with captured_events(breaker_module):
-        while clock.now < outage_s + 1500:
-            down = clock.now < outage_s
+        while clock.now < recovery + 1500:
+            down = clock.now < recovery
             result = _guarded_call(breaker, "downstream" if down else "ok")
             if result == "rejected" and not down:
-                last = clock.now - outage_s
-            clock.now += 1.0
+                last = clock.now - recovery
+            clock.now += 1.0 / rate
     return last
 
 
-# invariant [COUNTEREXAMPLE]: once the downstream is healthy again the breaker stops rejecting
-# within one window (the module docstring promises "最长约 120s")
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: at 1 request/s after a 240 s outage the default breaker still"
-    " rejects a call 835 s after the downstream recovered (7 windows), because every"
-    " rejection is itself recorded as a failure",
-)
+def _breaker_default(name: str) -> Any:
+    return inspect.signature(SREBreaker).parameters[name].default
+
+
+# invariant [TESTED]: once the downstream is healthy again the breaker stops rejecting within
+# one window (at one request per second; the bound for any rate is the next test)
 def test_breaker_stops_rejecting_within_one_window_of_recovery() -> None:
     window_s = inspect.signature(SREBreaker).parameters["window"].default
 
@@ -1246,15 +1486,75 @@ def test_breaker_stops_rejecting_within_one_window_of_recovery() -> None:
     assert worst <= window_s
 
 
-# invariant [COUNTEREXAMPLE; latent, no in-repo caller passes failure_ratio]: the breaker never
-# reports itself open while no call has failed
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample; latent, no in-repo caller passes failure_ratio:"
-    " SREBreaker(failure_ratio=0) logs circuit_breaker_open after 20 successful calls and no"
-    " failure (nothing is rejected, but the open signal is false)",
-)
+# invariant [TESTED]: whatever the request rate and wherever the outage falls relative to the
+# bucket boundaries, the last rejection comes at most one window plus one probe interval after
+# the recovery (the bound the module docstring states: 120 s + 12 s by default). Below one
+# request per probe interval the breaker never gathers `request` calls and never rejects
+def test_breaker_recovery_is_bounded_at_every_request_rate() -> None:
+    window_s = _breaker_default("window")
+    bound = window_s + window_s / _breaker_default("buckets")
+    worst = {
+        (rate, start): max(
+            _last_rejection_after_recovery(seed, rate=rate, start=start) for seed in range(2)
+        )
+        for rate in (0.05, 0.2, 1.0, 8.0)
+        for start in (0.0, 7.0)
+    }
+
+    assert {case: late for case, late in worst.items() if late > bound} == {}
+    # the faster rates did trip the breaker: the bound is not met by never rejecting
+    assert all(late > 0 for (rate, _), late in worst.items() if rate >= 1.0)
+
+
+# invariant [TESTED]: while the downstream stays down and no draw is lucky, an open breaker
+# lets exactly one call per probe interval (one bucket: window / buckets) reach it, however
+# many calls arrive
+def test_an_open_breaker_probes_a_dead_downstream_once_per_interval() -> None:
+    clock = _Clock()
+    breaker = SREBreaker("probing", clock=clock, random=lambda: 0.0)
+    request, window_s = _breaker_default("request"), _breaker_default("window")
+    interval = window_s / _breaker_default("buckets")
+    reached = []
+    with captured_events(breaker_module):
+        while clock.now < 4 * window_s:
+            if _guarded_call(breaker, "downstream") == "downstream":
+                reached.append(clock.now)
+            clock.now += 0.25
+
+    # the first `request` calls open the breaker; after that only the probes get through
+    assert reached[:request] == [index * 0.25 for index in range(request)]
+    probes = reached[request - 1 :]
+    assert len(probes) > 30
+    assert {later - earlier for earlier, later in zip(probes, probes[1:])} == {interval}
+
+
+# invariant [TESTED]: a rejection is recorded as a failure while the latest call that reached
+# the downstream failed (so the rejection rate holds during an outage) and is not recorded once
+# such a call has succeeded (so the old failures can leave the window); a new downstream
+# failure makes rejections count again
+def test_rejections_count_as_failures_only_while_the_downstream_is_failing() -> None:
+    clock = _Clock()
+    breaker = SREBreaker("recovering", clock=clock, random=lambda: 0.0)
+    request = _breaker_default("request")
+    interval = _breaker_default("window") / _breaker_default("buckets")
+    with captured_events(breaker_module):
+        for _ in range(request):
+            _guarded_call(breaker, "downstream")
+        assert _guarded_call(breaker, "ok") == "rejected"
+        assert breaker._stat.summary() == (0, request + 1)
+
+        clock.now += interval
+        assert _guarded_call(breaker, "ok") == "ok", "the probe"
+        assert [_guarded_call(breaker, "ok") for _ in range(5)] == ["rejected"] * 5
+        assert breaker._stat.summary() == (1, request + 2)
+
+        clock.now += interval
+        assert _guarded_call(breaker, "downstream") == "downstream", "the next probe"
+        assert _guarded_call(breaker, "ok") == "rejected"
+        assert breaker._stat.summary() == (1, request + 4)
+
+
+# invariant [TESTED]: the breaker never reports itself open while no call has failed
 def test_breaker_never_reports_open_without_a_failure() -> None:
     for failure_ratio in (0.9, 0.5, 0.0):
         breaker = SREBreaker("healthy", failure_ratio=failure_ratio, clock=lambda: 0.0)
@@ -1363,15 +1663,7 @@ async def test_every_5xx_surfaces_as_a_server_error() -> None:
     assert untyped == []
 
 
-# invariant [COUNTEREXAMPLE; latent, no in-repo BaseAPIClient subclass]: a 5xx is a ServerError
-# carrying its status, whatever its body
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample; latent, no in-repo BaseAPIClient subclass: a 502 whose JSON-typed"
-    " body is not UTF-8 (b'\\x80') raises APIError('Unexpected error ...') with status_code"
-    " None, and the breaker records a success",
-)
+# invariant [TESTED]: a 5xx is a ServerError carrying its status, whatever its body
 async def test_a_5xx_with_an_undecodable_json_body_is_still_a_server_error() -> None:
     ledger = _Ledger()
 
@@ -1384,6 +1676,34 @@ async def test_a_5xx_with_an_undecodable_json_body_is_still_a_server_error() -> 
 
     assert (type(raised.value), raised.value.status_code) == (ServerError, 502)
     assert ledger.entries == ["failure"]
+
+
+# invariant [TESTED]: a JSON-typed body that cannot be decoded never changes the outcome of a
+# call: the status decides it (a 2xx is returned with data None and its raw bytes, an error
+# status raises its typed error) and the breaker gets the entry the status calls for
+@hyp_settings(max_examples=60)
+@given(
+    status=st.sampled_from((200, 201, 404, 429, 500, 502, 503)),
+    body=st.sampled_from((b"\x80", b"\xff\xfe{", b"{", b"", b'{"a": NaN', b"\xc3")),
+)
+async def test_an_undecodable_json_body_never_changes_the_outcome(status: int, body: bytes) -> None:
+    ledger = _Ledger()
+
+    def garbage(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, content=body, headers={"content-type": "application/json"})
+
+    async with api_client(garbage, max_retries=0, circuit_breaker=ledger) as (client, _):
+        with captured_events(api_base):
+            if status < 400:
+                response = await client.get("/things")
+                assert (response.status_code, response.data) == (status, None)
+                assert response.raw_content == body
+            else:
+                with pytest.raises(APIError) as raised:
+                    await client.get("/things")
+                assert raised.value.status_code == status
+                assert type(raised.value) is TYPED_ERRORS[status]
+    assert ledger.entries == ["failure" if status >= 500 else "success"]
 
 
 def _scripted(outcomes: list[str]) -> Any:
@@ -1457,15 +1777,7 @@ async def test_request_headers_override_client_headers_without_changing_them(
     assert request.headers["authorization"] == f"Bearer {token}"
 
 
-# invariant [COUNTEREXAMPLE; latent, no in-repo BaseAPIClient subclass]: a per-request header
-# replaces the default of the same name
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample; latent, no in-repo BaseAPIClient subclass:"
-    " headers={'content-type': 'text/plain'} does not replace the default 'Content-Type': the"
-    " merge is case-sensitive, so both headers are sent",
-)
+# invariant [TESTED]: a per-request header replaces the default of the same name
 async def test_a_request_header_replaces_the_default_whatever_its_case() -> None:
     async with api_client(_ok, max_retries=0) as (client, http):
         await client.post("/things", headers={"content-type": "text/plain"})
@@ -1474,15 +1786,43 @@ async def test_a_request_header_replaces_the_default_whatever_its_case() -> None
     assert request.headers.get_list("content-type") == ["text/plain"]
 
 
-# invariant [COUNTEREXAMPLE; latent, no in-repo BaseAPIClient subclass]: debug logging never
-# writes the client's credentials
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample; latent, no in-repo BaseAPIClient subclass: with debug=True the"
-    " request log redacts only a header named Authorization: a token set with"
-    " set_auth_token(header_name='X-API-Key') and a password in base_url are logged in clear",
+def _recased(name: str, mask: int) -> str:
+    """``name`` with the letters picked by the bits of ``mask`` in upper case."""
+    return "".join(
+        char.upper() if mask >> index & 1 else char.lower() for index, char in enumerate(name)
+    )
+
+
+# invariant [TESTED]: header names are compared without regard to case at both levels: a
+# constructor header replaces the built-in default of that name, a per-request header replaces
+# both, exactly one value is sent, and the client's defaults are left as they were
+@hyp_settings(max_examples=80)
+@given(
+    name=st.sampled_from(("Content-Type", "Accept", "User-Agent", "X-Tenant")),
+    masks=st.tuples(st.integers(0, 2**12 - 1), st.integers(0, 2**12 - 1)),
+    values=st.tuples(st.none() | HEADER_VALUE, st.none() | HEADER_VALUE),
 )
+async def test_headers_override_one_another_whatever_their_case(
+    name: str, masks: tuple[int, int], values: tuple[str | None, str | None]
+) -> None:
+    (constructor_mask, request_mask), (from_constructor, from_request) = masks, values
+    defaults = {_recased(name, constructor_mask): from_constructor} if from_constructor else {}
+    per_request = {_recased(name, request_mask): from_request} if from_request else None
+    async with api_client(_ok, max_retries=0, headers=defaults) as (client, http):
+        built_in = httpx.Headers(BaseAPIClient(API).default_headers).get(name)
+        before = dict(client.default_headers)
+        await client.post("/things", headers=per_request)
+        assert client.default_headers == before
+
+    [request] = http.requests
+    expected = from_request or from_constructor or built_in
+    assert request.headers.get_list(name) == ([expected] if expected else [])
+    assert sum(header.lower() == name.lower() for header in before) == bool(
+        from_constructor or built_in
+    )
+
+
+# invariant [TESTED]: debug logging never writes the client's credentials
 async def test_debug_logging_never_contains_the_credentials() -> None:
     leaks = []
     for header_name in ("Authorization", "X-API-Key"):
@@ -1495,6 +1835,31 @@ async def test_debug_logging_never_contains_the_credentials() -> None:
         leaks += [(header_name, s) for s in ("token-456", "url-pw-123") if s in logged]
 
     assert leaks == []
+
+
+# invariant [TESTED]: once a header name was given to set_auth_token, debug logging leaves out
+# every header of that name, whatever its case and whether its value comes from the client or
+# from the request; the other headers and the URL without its userinfo are logged as they are
+@hyp_settings(max_examples=40)
+@given(
+    name=st.sampled_from(("Authorization", "X-API-Key", "Proxy-Authorization")),
+    mask=st.integers(0, 2**19 - 1),
+    per_request=st.booleans(),
+)
+async def test_debug_logging_leaves_out_the_auth_header_whatever_its_case(
+    name: str, mask: int, per_request: bool
+) -> None:
+    url = "https://svc:url-pw-123@api.example.com/v1"
+    async with api_client(_ok, url, max_retries=0, debug=True) as (client, _):
+        client.set_auth_token("token-456", header_name=name, prefix="")
+        headers = {_recased(name, mask): "request-token-789"} if per_request else None
+        with captured_events(api_base) as events:
+            await client.get("/things", headers=headers)
+
+    assert not any(s in repr(events) for s in ("token-456", "request-token-789", "url-pw-123"))
+    [logged] = [event for event in events if event["event"] == "api_request"]
+    assert logged["url"] == "https://api.example.com/v1/things"
+    assert sorted(logged["headers"]) == ["Accept", "Content-Type", "User-Agent"]
 
 
 # invariant [TESTED]: the breaker name a client derives from its base_url is the host alone:
@@ -1624,13 +1989,21 @@ def _dispatched_by_every_dispatcher_method() -> list[tuple[str, tuple[Any, ...],
         sent.append((name, tuple(args or ()), dict(kwargs or {})))
 
     dispatcher = dispatcher_module.TaskDispatcher()
-    with mock.patch.object(celery_config.celery_app, "send_task", record):
-        for name, method in inspect.getmembers(dispatcher, inspect.ismethod):
-            # enqueue() is the generic escape hatch: the caller names the task
-            if name.startswith("_") or name == "enqueue":
-                continue
-            parameters = inspect.signature(method).parameters.values()
-            method(*[SAMPLE_ARGUMENTS[str(parameter.annotation)] for parameter in parameters])
+    conf = celery_config.celery_app.conf
+    eager = conf.task_always_eager
+    # with eager mode on (the default outside production) the dispatcher runs a task inline
+    # and sends nothing: switch it off to see what goes to the broker
+    conf.task_always_eager = False
+    try:
+        with mock.patch.object(celery_config.celery_app, "send_task", record):
+            for name, method in inspect.getmembers(dispatcher, inspect.ismethod):
+                # enqueue() is the generic escape hatch: the caller names the task
+                if name.startswith("_") or name == "enqueue":
+                    continue
+                parameters = inspect.signature(method).parameters.values()
+                method(*[SAMPLE_ARGUMENTS[str(parameter.annotation)] for parameter in parameters])
+    finally:
+        conf.task_always_eager = eager
     return sent
 
 
@@ -1658,22 +2031,19 @@ def test_every_registered_task_is_bounded_routed_and_dispatchable() -> None:
         inspect.signature(tasks[name].run).bind(*args, **kwargs)
 
 
-# invariant [COUNTEREXAMPLE; latent, no in-repo caller of TaskDispatcher]: with task_always_eager
-# on (the app's default outside production) a dispatched task runs inline
+# invariant [TESTED]: with task_always_eager on (the app's default outside production) a
+# dispatched task runs inline
 @needs_celery
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample; latent, no in-repo caller of TaskDispatcher: it uses send_task(),"
-    " which ignores task_always_eager (Celery warns 'task_always_eager has no effect on"
-    " send_task') and publishes to the broker instead of running the task",
-)
 def test_dispatching_runs_the_task_inline_when_eager_mode_is_on() -> None:
     app = Celery("eager-probe", broker="memory://", backend="cache+memory://", set_as_current=False)
     app.conf.task_always_eager = True
     ran = []
 
-    @app.task(name="infrastructure.tasks.tasks.email.send_welcome_email")
+    # lazy=False registers the stand-in at once: the real task, a shared_task that every app
+    # picks up when it is finalized, then finds the name taken (otherwise which of the two
+    # runs depends on the order of Celery's finalizer set). shared=False keeps the stand-in
+    # out of every other app.
+    @app.task(name="infrastructure.tasks.tasks.email.send_welcome_email", shared=False, lazy=False)
     def send_welcome_email(user_id: int, email: str) -> None:
         ran.append((user_id, email))
 
@@ -1689,3 +2059,40 @@ def test_dispatching_runs_the_task_inline_when_eager_mode_is_on() -> None:
         app.close()
 
     assert ran == [(7, "someone@example.com")], [str(warning.message) for warning in caught]
+
+
+# invariant [TESTED]: with eager mode off the dispatcher sends the task to the broker by name,
+# with its arguments and without running it, and enqueue() does the same for a name that this
+# process has not registered (a task that lives in another service)
+@needs_celery
+def test_dispatching_sends_by_name_when_eager_mode_is_off() -> None:
+    app = Celery(
+        "broker-probe", broker="memory://", backend="cache+memory://", set_as_current=False
+    )
+    app.conf.task_always_eager = False
+    welcome = "infrastructure.tasks.tasks.email.send_welcome_email"
+    ran, sent = [], []
+
+    @app.task(name=welcome, shared=False, lazy=False)
+    def send_welcome_email(user_id: int, email: str) -> None:
+        ran.append((user_id, email))
+
+    def record(name: str, args: Any = (), kwargs: Any = None, **options: Any) -> None:
+        sent.append((name, tuple(args or ()), dict(kwargs or {})))
+
+    try:
+        with (
+            mock.patch.object(dispatcher_module, "celery_app", app),
+            mock.patch.object(app, "send_task", record),
+        ):
+            dispatcher = dispatcher_module.TaskDispatcher()
+            dispatcher.send_user_welcome_email(7, "someone@example.com")
+            dispatcher.enqueue("elsewhere.tasks.reindex", args=(3,), kwargs={"full": True})
+    finally:
+        app.close()
+
+    assert ran == []
+    assert sent == [
+        (welcome, (), {"user_id": 7, "email": "someone@example.com"}),
+        ("elsewhere.tasks.reindex", (3,), {"full": True}),
+    ]

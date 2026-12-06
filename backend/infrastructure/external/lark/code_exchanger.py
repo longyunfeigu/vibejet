@@ -89,6 +89,11 @@ class LarkAuthCodeExchanger:
         if not access_token:
             logger.warning("lark_token_exchange_missing_access_token")
             raise InvalidTokenException("lark token response missing access_token")
+        # 令牌要放进 Authorization 请求头，头的值只能是 ASCII：带别的字符的令牌发不出去
+        # （httpx 组头时抛 UnicodeEncodeError，不是 HTTPError），按上游回了坏响应处理
+        if not str(access_token).isascii():
+            logger.warning("lark_token_exchange_unusable_access_token")
+            raise InvalidTokenException("lark token response access_token not usable")
         return str(access_token)
 
     async def _fetch_user_info(self, client: httpx.AsyncClient, access_token: str) -> dict:

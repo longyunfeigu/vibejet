@@ -4,7 +4,7 @@ from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from application.dto import UserDTO
-from application.ports.document_parser import DocumentParserPort
+from application.ports.document_parser import DocumentParserPort, UnavailableDocumentParser
 from application.ports.idempotency import IdempotencyStore
 from application.ports.llm import LLMPort
 from application.ports.security import PasswordHasher, TokenProvider
@@ -47,6 +47,7 @@ class _NoopIdempotencyStore:
 
 
 _noop_idempotency_store: IdempotencyStore = _NoopIdempotencyStore()
+_unavailable_document_parser: DocumentParserPort = UnavailableDocumentParser()
 
 # 进程级单例：密码哈希与令牌签发是无状态纯计算
 _password_hasher = PwdlibPasswordHasher()
@@ -160,7 +161,12 @@ async def get_file_asset_service(
 
 
 async def get_document_parser() -> DocumentParserPort:
-    return get_parser()
+    try:
+        return get_parser()
+    except Exception:  # noqa: BLE001 - 构造失败的原因不限于缺依赖
+        # 解析器是可选能力（DOCUMENT__REQUIRED=false 时启动只告警）。构造不出来时给占位实现：
+        # 读取、删除照常，要解析的路由由服务回 503，而不是整个文档模块 500
+        return _unavailable_document_parser
 
 
 async def get_document_service(

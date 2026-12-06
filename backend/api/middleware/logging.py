@@ -9,7 +9,7 @@
 import json
 import time
 from typing import Any, cast
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -216,9 +216,21 @@ class LoggingMiddleware:
         # Referer
         referer = self._get_header(scope, "Referer")
         if referer:
-            info["referer"] = referer
+            info["referer"] = self._sanitize_url(referer)
 
         return info
+
+    def _sanitize_url(self, url: str) -> str:
+        """Referer 的查询串和请求自己的查询串走同一套脱敏，片段丢掉。
+
+        OAuth 回调页的地址是 ``…/callback?code=…``，换 token 的请求从那个页面发出，Referer 里
+        就带着授权码。
+        """
+        base, _, query = url.partition("#")[0].partition("?")
+        params = self._sanitize_data(
+            {k: v if len(v) > 1 else v[0] for k, v in parse_qs(query).items()}
+        )
+        return f"{base}?{urlencode(params, doseq=True, safe='*')}" if params else base
 
     def _should_log_body_from_scope(self, scope: Scope) -> bool:
         """判断是否需要记录请求体。"""
@@ -249,7 +261,11 @@ class LoggingMiddleware:
         snippet = body[: self.max_body_log_bytes]
 
         parsed: Any = None
-        if "application/json" in content_type:
+        # FastAPI 把 application/json 和 application/*+json 都当 JSON 解析（登录接口收
+        # application/vnd.api+json）：这里用同一条规则，否则那样发来的密码会按纯文本原样进日志
+        media_type = content_type.split(";", 1)[0].strip()
+        is_json_subtype = media_type.startswith("application/") and media_type.endswith("+json")
+        if "application/json" in content_type or is_json_subtype:
             try:
                 parsed = json.loads(snippet.decode("utf-8", errors="ignore"))
             except Exception:
@@ -282,7 +298,8 @@ class LoggingMiddleware:
                 return tuple(self._sanitize_data(v) for v in data)
             return data
         except Exception:
-            return data
+            # 脱敏自己出错（嵌套几百层时递归溢出）就整段不记：原样返回等于把没脱敏的内容写进日志
+            return "***"
 
     def _log_response(self, status_code: int, duration: float, request_info: dict) -> None:
         """根据状态码选择日志级别记录响应。"""

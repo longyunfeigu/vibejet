@@ -9,7 +9,10 @@ from ..exceptions import SerializationError
 class JsonSerializer:
     def dumps(self, obj: Any) -> bytes:
         try:
-            return json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            # allow_nan=False: NaN / Infinity are not JSON (RFC 8259); other parsers reject them
+            return json.dumps(
+                obj, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+            ).encode("utf-8")
         except Exception as e:  # noqa: BLE001
             raise SerializationError(str(e)) from e
 

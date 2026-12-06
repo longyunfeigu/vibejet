@@ -232,6 +232,9 @@ msgstr "Document is not ready yet"
 msgid "document.already_processing"
 msgstr "Document is already being processed"
 
+msgid "document.parser_unavailable"
+msgstr "Document parsing is not available"
+
 msgid "document.create.success"
 msgstr "Document created; parsing in progress"
 

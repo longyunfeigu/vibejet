@@ -64,6 +64,11 @@ class _Repo:
         self._items[asset.id] = asset
         return asset
 
+    async def update_if_pending(self, asset: FileAsset) -> bool:
+        # 这组用例里拒收时没有并发确认：库里的行就是调用方读到的那条 pending，条件写恒命中
+        self._items[asset.id] = asset
+        return True
+
 
 class _RecordingUoW:
     """记录 enter/exit 时序与工厂 kwargs 的 fake UoW（工厂即实例自身）。"""

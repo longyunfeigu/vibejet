@@ -143,6 +143,20 @@ class SQLAlchemyFileAssetRepository(SoftDeleteFilterMixin, FileAssetRepository):
         )
         return asset
 
+    async def update_if_pending(self, asset: FileAsset) -> bool:
+        try:
+            await execute_targeted_update(
+                self.session,
+                FileAssetModel,
+                asset.id,
+                self._update_values(asset),
+                not_found=lambda: FileAssetNotFoundException(asset.id),
+                extra_where=(FileAssetModel.status == "pending",),
+            )
+        except FileAssetNotFoundException:
+            return False
+        return True
+
     async def get_by_id(
         self, asset_id: int, *, include_deleted: bool = False
     ) -> Optional[FileAsset]:

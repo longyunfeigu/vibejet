@@ -58,5 +58,10 @@ class User(BaseEntity[int]):
         self.hashed_password = hashed_password
         self._touch()
 
+    def clear_password_hash(self) -> None:
+        """作废本地密码：之后这个账号只能用联合登录进。"""
+        self.hashed_password = None
+        self._touch()
+
     def can_authenticate(self) -> bool:
         return self.is_active and not self.is_deleted()

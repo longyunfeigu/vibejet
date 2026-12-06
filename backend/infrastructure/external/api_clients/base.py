@@ -148,6 +148,24 @@ def _breaker_name(base_url: str) -> str:
     return host or "api-client"
 
 
+def _override_headers(base: Dict[str, str], overrides: Dict[str, str]) -> Dict[str, str]:
+    """overrides 覆盖 base 里的同名请求头。HTTP 头名不分大小写：只按字典键覆盖的话，
+    "content-type" 盖不掉 "Content-Type"，两个都会发出去。"""
+    replaced = {name.lower() for name in overrides}
+    kept = {name: value for name, value in base.items() if name.lower() not in replaced}
+    return {**kept, **overrides}
+
+
+def _without_credentials(url: str) -> str:
+    """日志里用的 URL：去掉 userinfo（base_url 可能带凭据）。"""
+    if "@" not in url:
+        return url
+    try:
+        return str(httpx.URL(url).copy_with(userinfo=b""))
+    except httpx.InvalidURL:
+        return "<unparseable url>"
+
+
 # Retry logic is handled by httpx-retries transport
 
 
@@ -201,7 +219,10 @@ class BaseAPIClient:
             "User-Agent": "FastAPI-Forge/1.0",
         }
         if headers:
-            self.default_headers.update(headers)
+            self.default_headers = _override_headers(self.default_headers, headers)
+
+        # 带凭据的请求头名（小写）：debug 日志里不记它们的值
+        self._credential_headers = {"authorization"}
 
         # 设置认证
         if auth_token:
@@ -214,6 +235,7 @@ class BaseAPIClient:
         self, token: str, header_name: str = "Authorization", prefix: str = "Bearer"
     ):
         """设置认证令牌"""
+        self._credential_headers.add(header_name.lower())
         self.default_headers[header_name] = f"{prefix} {token}" if prefix else token
 
     def remove_auth_token(self, header_name: str = "Authorization"):
@@ -257,11 +279,13 @@ class BaseAPIClient:
         """记录请求日志（结构化字段）。"""
         if self.debug:
             headers = kwargs.get("headers", {}) or {}
-            redacted = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+            redacted = {
+                k: v for k, v in headers.items() if k.lower() not in self._credential_headers
+            }
             logger.debug(
                 "api_request",
                 method=method,
-                url=url,
+                url=_without_credentials(url),
                 params=kwargs.get("params"),
                 json=kwargs.get("json"),
                 headers=redacted,
@@ -390,10 +414,7 @@ class BaseAPIClient:
 
     def _merge_headers(self, headers: Optional[Dict[str, str]]) -> Dict[str, str]:
         """默认请求头叠加本次请求头（不改动 default_headers）"""
-        request_headers = {**self.default_headers}
-        if headers:
-            request_headers.update(headers)
-        return request_headers
+        return _override_headers(self.default_headers, headers or {})
 
     async def _send_once(
         self,
@@ -445,7 +466,8 @@ class BaseAPIClient:
         if "application/json" in content_type:
             try:
                 response_data = response.json()
-            except json.JSONDecodeError:
+            except ValueError:
+                # JSONDecodeError 和响应体不是合法 UTF-8 时的 UnicodeDecodeError 都是 ValueError
                 response_data = None
 
         return APIResponse(

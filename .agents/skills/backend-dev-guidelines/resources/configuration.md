@@ -19,6 +19,9 @@ Use this for `backend/core/config.py`, settings models, environment parsing, and
 ## Environment Shape
 
 - Preserve existing nested env naming such as `DATABASE__URL`, `REDIS__URL`, and provider-specific nested settings.
+- A settings group derives from `SettingsGroup` (`backend/core/config.py`), so a `<GROUP>__<KEY>` its group does not declare
+  stops startup — whether it sits in `.env` or in the process environment. Removing a field therefore breaks every
+  deployment that still sets it: keep the field and reject its old values with a migration hint (see `KAFKA__DRIVER`).
 - Keep `.env.example` / `env.example` aligned when adding required public configuration keys.
 - If a setting affects public API behavior, document the behavior under `docs/project/api/` when stable.
 
@@ -33,4 +36,3 @@ Use this for `backend/core/config.py`, settings models, environment parsing, and
 - Required secrets fail fast when absent.
 - Examples are safe and non-secret.
 - Tests cover parsing or validation for nontrivial settings.
-

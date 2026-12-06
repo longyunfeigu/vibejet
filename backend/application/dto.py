@@ -8,6 +8,8 @@ from typing import Any, ClassVar, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_serializer
 
+from domain.user.oauth_account import is_placeholder_email
+
 # 主键和 INTEGER 列在 PostgreSQL 上是 32 位：范围外的整数要到驱动那里才报错（500），在入口就拒掉
 DB_INT_MAX = 2**31 - 1
 DB_INT_MIN = -(2**31)
@@ -218,6 +220,13 @@ class RegisterRequestDTO(RequestDTO):
     password: str = Field(min_length=8, max_length=128)
     full_name: Optional[str] = Field(default=None, max_length=100)
 
+    @field_validator("email")
+    @classmethod
+    def _email_is_not_a_placeholder(cls, value: str) -> str:
+        if is_placeholder_email(value):
+            raise ValueError("addresses at '<name>.local' are reserved, use another email")
+        return value
+
 
 class LoginRequestDTO(RequestDTO):
     """Input for login. `username` accepts username or email."""
@@ -319,6 +328,13 @@ class MessageDTO_Agent(DTOBase):
     model_config = ConfigDict(from_attributes=True)
 
 
+# Run 上存的 error_message 是排障用的原文：上游 LLM 的报错可能带内部网关地址、账号 ID，
+# 落库失败的异常文本可能带 SQL。原文只留在库和日志里；接口只原样返回应用自己写的固定文案
+# （客户端断连），其余一律换成 RUN_FAILED_MESSAGE
+RUN_CANCELLED_BY_CLIENT = "stream cancelled by client"
+RUN_FAILED_MESSAGE = "run failed, see server logs"
+
+
 class RunDTO(DTOBase):
     """Run tracking DTO."""
 
@@ -335,6 +351,13 @@ class RunDTO(DTOBase):
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("error_message")
+    @classmethod
+    def _hide_stored_error_text(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or value == RUN_CANCELLED_BY_CLIENT:
+            return value
+        return RUN_FAILED_MESSAGE
 
 
 class ChatRequestDTO(RequestDTO):

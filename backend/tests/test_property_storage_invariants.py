@@ -26,6 +26,7 @@ idempotency store (``test_idem_store_fake_answers_like_the_real_redis_store``).
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import hashlib
 import inspect
@@ -41,6 +42,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+import anyio
 import pytest
 import sqlalchemy as sa
 from fastapi.dependencies.models import Dependant
@@ -59,7 +61,11 @@ from api.routes import storage as storage_routes
 from api.utils.idempotency import validate_idempotency_key
 from application.dto import PresignUploadRequestDTO
 from application.services.file_asset_service import FileAssetApplicationService
-from application.services.idempotency_service import _store_key
+from application.services.idempotency_service import (
+    IdempotencyDecision,
+    IdempotencyService,
+    _store_key,
+)
 from application.utils.storage import build_storage_key
 from application.utils.time import utcnow
 from domain.common.exceptions import (
@@ -78,7 +84,7 @@ from infrastructure.adapters.idempotency_store import RedisIdempotencyStore
 from infrastructure.adapters.storage_port import StorageProviderPortAdapter
 from infrastructure.external.storage import factory as storage_factory
 from infrastructure.external.storage.config import StorageConfig, StorageType
-from infrastructure.external.storage.exceptions import NotFoundError
+from infrastructure.external.storage.exceptions import NotFoundError, StorageError
 from infrastructure.external.storage.providers.local import LocalProvider
 from infrastructure.external.storage.utils import LoggingMiddleware, MiddlewareStorage
 from infrastructure.models.file_asset import FileAssetModel
@@ -87,7 +93,6 @@ from infrastructure.unit_of_work import SQLAlchemyUnitOfWork
 from tests.test_file_ownership import _app
 from tests.test_property_storage_bugs import (
     API_PREFIX,
-    DELETE_RACE_GAPS,
     MEDIA_TYPES,
     OWNER,
     STATUSES,
@@ -99,12 +104,14 @@ from tests.test_property_storage_bugs import (
     RecordingMultipart,
     ScriptedFiles,
     World,
+    _DeleteAfter,
     aiter_chunks,
     api_routes,
     check_values,
     committed,
     delete_race_outcomes,
     explore,
+    listening,
     listing_prefixes,
     local_arguments,
     local_sandbox,
@@ -238,6 +245,7 @@ _REPOSITORY_WRITES: dict[str, Callable[[FileAsset], None]] = {
     "delete": FileAsset.mark_deleted,
     "describe": lambda asset: asset.update_object_metadata(size=7, etag="etag"),
 }
+_REPOSITORY_WRITE_VERBS = ["update", "update_if_not_deleted", "update_if_pending"]
 _OWNERS = st.sampled_from([None, OWNER, STRANGER])
 _HOLDERS = st.sampled_from(["a", "b"])
 _REPOSITORY_STEP = st.one_of(
@@ -246,7 +254,10 @@ _REPOSITORY_STEP = st.one_of(
     st.tuples(st.just("get_by_key"), st.integers(0, 2), st.booleans()),
     st.tuples(st.just("hold"), _HOLDERS, st.integers(1, 3), st.booleans()),
     st.tuples(
-        st.just("write"), _HOLDERS, st.sampled_from(sorted(_REPOSITORY_WRITES)), st.booleans()
+        st.just("write"),
+        _HOLDERS,
+        st.sampled_from(sorted(_REPOSITORY_WRITES)),
+        st.sampled_from(_REPOSITORY_WRITE_VERBS),
     ),
     st.tuples(
         st.just("list"),
@@ -265,7 +276,7 @@ _REPOSITORY_HISTORIES = st.builds(
         ("hold", "a", 1, False),
         ("hold", "b", 1, False),
         *before,
-        ("write", "b", "delete", False),
+        ("write", "b", "delete", "update"),
         ("observe",),
         *after,
         ("observe",),
@@ -337,11 +348,10 @@ class _RepositoryTwin:
         if fake is not None:
             self._held[holder] = (fake, real)
 
-    async def write(self, holder: str, kind: str, guarded: bool) -> None:
+    async def write(self, holder: str, kind: str, verb: str) -> None:
         fake, real = self._held[holder]
         for copy in (fake, real):
             _REPOSITORY_WRITES[kind](copy)
-        verb = "update_if_not_deleted" if guarded else "update"
         await self._ask(
             lambda repo: getattr(repo, verb)(fake), lambda repo: getattr(repo, verb)(real)
         )
@@ -358,11 +368,12 @@ class _RepositoryTwin:
 
 # invariant [TESTED]: the in-memory AssetTable that the service-level properties of both files
 # run against answers like the real SQLAlchemy repository on SQLite: for any sequence of create
-# / get / get-by-key / list / count / update / guarded update around a soft delete, with
+# / get / get-by-key / list / count / update / either guarded update around a soft delete, with
 # possibly stale copies held by two callers, both sides return the same rows, the same pages and
-# the same errors (so the soft-delete filter, the owner filter, key uniqueness and the
-# deleted_at guard that the fake re-implements are the real ones). Not compared: the kind
-# filter, and behaviour under concurrent transactions (the fake has none)
+# the same errors (so the soft-delete filter, the owner filter, key uniqueness and the two
+# guards, ``deleted_at IS NULL`` and ``status = 'pending'``, that the fake re-implements are the
+# real ones). Not compared: the kind filter, and behaviour under concurrent transactions (the
+# fake has none)
 @hypothesis_settings(max_examples=15, suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(steps=_REPOSITORY_HISTORIES)
 async def test_asset_table_fake_answers_like_the_real_repository(
@@ -716,21 +727,78 @@ def _stale_confirm_race() -> Race:
     return Race([first, reupload_then_confirm()], world)
 
 
-# invariant [COUNTEREXAMPLE; reachable over HTTP, needs a confirm that overlaps a re-upload and
-# the confirm of that re-upload; shown here on the real service over the modelled store]: an
-# upload whose confirm succeeded stays, whatever another confirm of the same asset does
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: a confirm decides to clean up from the asset it read (pending) and "
-    "the object it saw (non-compliant); when the owner uploads a compliant object and a second "
-    "confirm activates the asset before that clean-up runs, the clean-up deletes the object and "
-    "the asset the second confirm has just answered 200 for",
-)
+# invariant [PROVED-MODEL]: an upload whose confirm succeeded stays, whatever another confirm of
+# the same asset does. For every interleaving of a confirm that met a non-compliant object with
+# the owner's compliant re-upload and the confirm of that re-upload (bounds: these two requests
+# on one pending asset, statement-atomic store): when a confirm answered 200 the asset is active
+# and its object is there; when none did, the asset is deleted, as the rejecting confirm
+# decided. The rejecting confirm used to clean up from what it had read earlier; it now removes
+# the object only after its own guarded write moved the row from pending to deleted.
+# real: FileAssetApplicationService; modelled: repository (AssetTable, one atomic step per call)
+# and storage port. The SQL guard itself is exercised on the real repository by
+# test_a_rejecting_write_only_changes_a_row_that_is_still_pending
 def test_a_confirmed_upload_survives_a_stale_confirm() -> None:
-    for race, trace in explore(_stale_confirm_race):
-        if 1 in race.results:  # the confirm of the compliant re-upload succeeded
-            assert race.world.table.rows[1].status == "active" and race.world.objects, trace
+    survived = 0
+    schedules = list(explore(_stale_confirm_race))
+    for race, trace in schedules:
+        row = race.world.table.rows[1]
+        assert race.world.storage_calls_inside_uow == [], trace
+        if race.results:  # the first confirm can succeed too, when it only saw the re-upload
+            assert row.status == "active" and race.world.objects, trace
+        else:
+            assert (row.status, row.deleted_at is not None) == ("deleted", True), trace
+        if isinstance(race.errors.get(0), FileTooLargeException) and 1 in race.results:
+            survived += 1  # the shape that used to lose the file: rejected first, confirmed second
+    assert survived > 0 and len(schedules) > 100
+
+
+_STALE_WRITES: dict[str, Callable[[FileAsset], None]] = {
+    "pending": lambda asset: None,
+    "active": FileAsset.mark_active,
+    "deleted": FileAsset.mark_deleted,
+}
+
+
+async def _reject_a_stale_copy(
+    sessions: Any, key: str, change: Callable[[FileAsset], None]
+) -> tuple[bool, FileAsset]:
+    """Read a new pending row, let another request commit ``change``, then reject the old copy.
+
+    Returns whether the rejecting write was applied, and the row as stored afterwards.
+    """
+    now = utcnow()
+    fresh = FileAsset(key=key, owner_id=OWNER, created_at=now, updated_at=now)
+    created = await committed(sessions, lambda repo: repo.create(fresh))
+    stale = await committed(sessions, lambda repo: repo.get_by_id(created.id))
+    other = replace(stale)
+    change(other)
+    await committed(sessions, lambda repo: repo.update(other))
+
+    stale.mark_deleted()
+    applied = await committed(sessions, lambda repo: repo.update_if_pending(stale))
+    row = await committed(sessions, lambda repo: repo.get_by_id(created.id, include_deleted=True))
+    return applied, row
+
+
+# invariant [TESTED; exhaustive over every status (read from the entity) the row can have moved
+# to since it was read]: the guarded write behind a rejection changes a row only while it is
+# still pending. A request holds a copy of a pending row; another request commits a change of
+# status; the first then writes its copy back as deleted with ``update_if_pending``: the write
+# is applied exactly when the stored row was still pending, and otherwise the row stays as the
+# other request left it.
+# real: SQLAlchemy repository and SQL on SQLite, every statement its own committed transaction
+# (this checks the WHERE clause, not what two open PostgreSQL transactions see of each other)
+async def test_a_rejecting_write_only_changes_a_row_that_is_still_pending(sqlite_engine) -> None:
+    assert set(_STALE_WRITES) == set(STATUSES)
+    async with sqlite_engine() as engine:
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        for stored, change in _STALE_WRITES.items():
+            applied, row = await _reject_a_stale_copy(sessions, f"k/{stored}", change)
+            assert applied is (stored == "pending"), stored
+            assert row.status == ("deleted" if applied else stored), stored
+            assert (row.deleted_at is not None) == (row.status == "deleted"), stored
+        missing = FileAsset(id=10**6, key="k/missing", owner_id=OWNER)
+        assert await committed(sessions, lambda repo: repo.update_if_pending(missing)) is False
 
 
 # ---------------------------------------------------------------------------
@@ -784,19 +852,76 @@ def test_concurrent_presigns_never_overlap_and_never_leak_the_lock() -> None:
     assert explored > 500
 
 
-# invariant [COUNTEREXAMPLE; reachable over HTTP, needs a retry that overlaps the first request]:
-# one Idempotency-Key runs its side effect at most once, however two requests carrying it
-# interleave
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: decide() reads the result before taking the lock and never re-reads "
-    "it, so a request that read 'no result' just before the first one finished runs again",
-)
+# invariant [PROVED-MODEL]: one Idempotency-Key runs its side effect exactly once, however two
+# requests carrying it interleave (bounds: 2 requests, same or different body, no failure, atomic
+# store operations, no lock expiry, no store outage). decide() used to read the result only
+# before taking the lock, so a request that read "no result" just before the first one finished
+# ran again; it now reads again once it holds the lock.
+# real: route handler, IdempotencyContext, IdempotencyService; modelled: the idempotency store
+# (IdemStore) and the file service (ScriptedFiles)
 def test_one_idempotency_key_executes_at_most_once() -> None:
     for filenames in (("a.txt", "a.txt"), ("a.txt", "b.txt")):
         for race, trace in explore(_presign_race(filenames, 0)):
-            assert len(race.world.files.executed) <= 1, (filenames, trace)
+            assert len(race.world.files.executed) == 1, (filenames, trace)
+
+
+class _ResultLandsBeforeTheLock(IdemStore):
+    """The first request stores its result and frees the lock just after this one's first read."""
+
+    async def try_start(self, *, scope: str, key: str, request_hash: str, ttl_seconds: int) -> bool:
+        await self.set_result(
+            scope=scope, key=key, request_hash="first", payload={"id": 1}, ttl_seconds=ttl_seconds
+        )
+        return await super().try_start(
+            scope=scope, key=key, request_hash=request_hash, ttl_seconds=ttl_seconds
+        )
+
+
+# invariant [TESTED]: a request that takes the lock and then finds a stored result does not
+# execute and gives the lock back: the same body replays the result, another body is refused as
+# a reused key (2 cases: the result arrives between the first read and the lock)
+@pytest.mark.parametrize("request_hash", ["first", "second"])
+async def test_a_result_found_after_taking_the_lock_is_replayed(request_hash: str) -> None:
+    store = _ResultLandsBeforeTheLock()
+    service = IdempotencyService(store=store)
+
+    decision, raised = await outcome(
+        service.decide(scope="scope", subject="user:1", key="retry-key", request_hash=request_hash)
+    )
+
+    assert store.locks == set()
+    if request_hash == "first":
+        assert decision == IdempotencyDecision(execute=False, payload={"id": 1})
+    else:
+        assert getattr(raised, "message_key", None) == "idempotency.key.reused"
+
+
+class _LockCannotBeGivenBack(_ResultLandsBeforeTheLock):
+    """The store goes away right after the result was read back: the release fails."""
+
+    async def release(self, *, scope: str, key: str) -> None:
+        raise RuntimeError("store is down")
+
+
+# invariant [TESTED]: once the stored result has been read, a lock that cannot be given back does
+# not change the answer. The request still replays (or is refused as a reused key) and the lock
+# is left to its TTL; letting the failure out would make the route fall back to executing, a
+# second time (2 cases)
+@pytest.mark.parametrize("request_hash", ["first", "second"])
+async def test_a_lock_that_cannot_be_released_does_not_lose_the_stored_result(
+    request_hash: str,
+) -> None:
+    store = _LockCannotBeGivenBack()
+    service = IdempotencyService(store=store)
+
+    decision, raised = await outcome(
+        service.decide(scope="scope", subject="user:1", key="retry-key", request_hash=request_hash)
+    )
+
+    if request_hash == "first":
+        assert decision == IdempotencyDecision(execute=False, payload={"id": 1})
+    else:
+        assert getattr(raised, "message_key", None) == "idempotency.key.reused"
 
 
 # ---------------------------------------------------------------------------
@@ -1486,15 +1611,12 @@ async def test_local_relay_uploads_leave_no_unreferenced_file(
             assert await box.provider.download(row.key) == body
 
 
-# invariant [COUNTEREXAMPLE; reachable over HTTP on local storage; depends on filesystem
-# NAME_MAX = 255]: the same conservation law for every filename the route accepts
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: a legal 216-char filename with a 214-char extension makes the "
-    "object fit NAME_MAX but its '.meta' sidecar not; the upload fails with 500 after the object "
-    "was written, and nothing removes it",
-)
+# invariant [TESTED; one filename, the outcome depends on filesystem NAME_MAX = 255]: the same
+# conservation law for a filename the route accepts but local storage cannot hold. A legal
+# 216-char filename with a 214-char extension makes the object fit NAME_MAX but its '.meta'
+# sidecar not; the upload is still refused (500), and the object it had already written used to
+# stay behind.
+# real: route, service, port adapter, middleware, LocalProvider on disk; modelled: repository
 async def test_local_relay_upload_with_a_long_extension_leaves_no_orphan() -> None:
     world = World()
     with _sandbox() as box, capture_logs():
@@ -1504,6 +1626,49 @@ async def test_local_relay_upload_with_a_long_extension_leaves_no_orphan() -> No
                 files={"file": ("a." + "e" * 214, b"x", "application/octet-stream")},
             )
         assert _unreferenced_files(box, world) == []
+
+
+def _files_under(root: pathlib.Path) -> list[str]:
+    return sorted(str(path.relative_to(root)) for path in root.rglob("*") if path.is_file())
+
+
+# invariant [TESTED]: a local upload that fails once its data file exists leaves neither the data
+# file nor a sidecar, whatever interrupts it (2 interruptions, injected at the sidecar write: the
+# OSError an over-long sidecar name gives, and a cancellation); an upload that cannot open its
+# file at all removes nothing (1 case: the key names a directory)
+# real: LocalProvider on a real directory; injected: the failure of the sidecar write
+@pytest.mark.parametrize("failure", [OSError("File name too long"), asyncio.CancelledError()])
+async def test_a_failed_local_upload_leaves_no_file(failure: BaseException) -> None:
+    with _sandbox() as box, capture_logs():
+        await box.provider.upload(b"kept", "d/kept.txt", None, "text/plain")
+        before = _files_under(box.root)
+
+        with mock.patch.object(box.provider, "_save_metadata", side_effect=failure):
+            _, raised = await outcome(box.provider.upload(b"x", "d/new.txt", None, "text/plain"))
+        assert raised is not None and _files_under(box.root) == before
+
+        _, raised = await outcome(box.provider.upload(b"x", "d", None, "text/plain"))
+        assert raised is not None and _files_under(box.root) == before
+
+
+# invariant [TESTED; one case]: the same when the upload is cancelled the way a web request is,
+# by a cancel scope that keeps cancelling whatever its task awaits next (the clean-up itself
+# awaits, once per file)
+# real: LocalProvider on a real directory; injected: the scope is cancelled right after the
+# sidecar was written
+async def test_a_local_upload_cancelled_by_its_scope_leaves_no_file() -> None:
+    with _sandbox() as box, capture_logs():
+        before = _files_under(box.root)
+        with anyio.CancelScope() as scope:
+
+            async def cancelled_here(file_path: pathlib.Path, *_arguments: Any) -> None:
+                box.provider._metadata_path(file_path).write_bytes(b"{}")
+                scope.cancel()
+                await anyio.sleep(0)
+
+            with mock.patch.object(box.provider, "_save_metadata", cancelled_here):
+                await box.provider.upload(b"x", "d/new.txt", None, "text/plain")
+        assert scope.cancelled_caught and _files_under(box.root) == before
 
 
 # ---------------------------------------------------------------------------
@@ -1588,14 +1753,9 @@ async def test_local_sidecar_files_are_not_objects() -> None:
         assert await box.provider.exists("report.meta") is False
 
 
-# invariant [COUNTEREXAMPLE; latent, no caller today]: list_objects(prefix) returns every key
-# that starts with the prefix
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: when the prefix is itself an object key, the exact-file fast path "
-    "returns only that object and drops the other keys sharing the prefix",
-)
+# invariant [TESTED; 2 keys, one a prefix of the other]: list_objects(prefix) returns every key
+# that starts with the prefix. A prefix that was itself an object key used to return that object
+# alone (an exact-file shortcut) and drop the other keys sharing the prefix.
 async def test_local_listing_by_prefix_returns_every_matching_key() -> None:
     with _sandbox() as box, capture_logs():
         for key in ("ab", "abc"):
@@ -1604,38 +1764,29 @@ async def test_local_listing_by_prefix_returns_every_matching_key() -> None:
         assert sorted(item.key for item in listed) == ["ab", "abc"]
 
 
-# invariant [COUNTEREXAMPLE; latent, no caller today]: exists() answers for any key and never
-# raises (its own comment: an invalid key counts as "does not exist")
-@pytest.mark.xfail(
-    strict=True,
-    raises=ValueError,
-    reason="counterexample: a key containing NUL raises ValueError('embedded null byte') since "
-    "64d2289 narrowed the bare except to (OSError, StorageError)",
-)
+# invariant [TESTED; one key]: exists() answers for any key and never raises (its own comment:
+# an invalid key counts as "does not exist"). A key containing NUL used to raise
+# ValueError('embedded null byte') since 64d2289 narrowed the bare except.
 async def test_local_exists_never_raises() -> None:
     with _sandbox() as box, capture_logs():
         assert await box.provider.exists("a\x00b") is False
 
 
 _RACE_KEY = "d/e/f.json"
+# the calls that used to test for the object and then act on it (download and stream_download
+# were fixed earlier, 4063c0e)
+_ONCE_CHECK_THEN_ACT = ["copy", "delete", "get_metadata", "list_objects", "move"]
 
 
-# invariant [COUNTEREXAMPLE; get_metadata: reachable over HTTP on local storage, when the object
-# is deleted while /storage/complete reads it (a second confirm that rejects it does that) the
-# answer is 500 instead of 409 - shown with the delete injected, not with two real requests;
-# the other five: latent, no caller today or the caller swallows the error]: a provider call
-# that races a delete of its object ends exactly as it would with the object there for the
-# whole call or deleted before it. Holds for every other public async method (bugs file,
-# 4063c0e); the delete lands after each path-based file-system call the operation makes.
+# invariant [TESTED; one nested key, one body, the delete injected after each path-based
+# file-system call the operation makes, not between two descriptor-level steps]: a provider call
+# that races a delete of its object answers exactly as it would with the object there for the
+# whole call or deleted before it. These six used to end in a generic StorageError (a raw
+# FileNotFoundError for multipart_upload_complete); for get_metadata that was reachable over
+# HTTP: an object deleted while /storage/complete read it answered 500 instead of 409.
+# Compared: how the call ends (value or exception type), not what it leaves on disk.
 # real: LocalProvider on a real directory, nothing modelled
-@pytest.mark.parametrize("name", sorted(DELETE_RACE_GAPS))
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: the call checks that the object exists and then acts on it; a delete "
-    "landing in between ends in a generic StorageError (a raw FileNotFoundError for "
-    "multipart_upload_complete) instead of the answer for a present or an absent object",
-)
+@pytest.mark.parametrize("name", [*_ONCE_CHECK_THEN_ACT, "multipart_upload_complete"])
 async def test_every_local_call_racing_a_delete_sees_the_object_or_its_absence(name: str) -> None:
     prefixes = listing_prefixes(_RACE_KEY) if name == "list_objects" else [_RACE_KEY]
     with local_sandbox() as box, capture_logs():
@@ -1643,18 +1794,61 @@ async def test_every_local_call_racing_a_delete_sees_the_object_or_its_absence(n
             race = await delete_race_outcomes(box, name, _RACE_KEY, b"payload", prefix=prefix)
             for point, seen in race.racing.items():
                 assert seen in (race.there, race.gone), (name, point, seen)
+            if name in {"copy", "move", "get_metadata"}:
+                assert race.gone == ("raised", "NotFoundError"), name
+            assert race.racing, name
 
 
-# invariant [COUNTEREXAMPLE; reachable on every keyed local-storage call; the cost is a few
-# stat-class syscalls per call, so it matters only on a slow or remote file system]: provider
-# code makes no path-based file-system call on the event-loop thread at all.
+# invariant [TESTED; one nested key, the delete injected after each path-based file-system call
+# the copy makes]: a copy that races a delete of its source is all or nothing: it answers
+# NotFoundError and writes nothing, or it returns True and the destination holds the source's
+# bytes and its sidecar.
 # real: LocalProvider on a real directory, nothing modelled
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: _safe_path resolves the key with Path.resolve() (lstat/stat per path "
-    "component) on the event loop; 4063c0e moved every other blocking call to a thread",
-)
+async def test_a_local_copy_racing_a_delete_is_all_or_nothing() -> None:
+    body, target = b"payload", f"{_RACE_KEY}.copy"
+    with local_sandbox() as box, capture_logs():
+        copy, sidecar = box.root / target, box.provider._metadata_path(box.root / target)
+        steps: list[str] = []
+        await reset_local(box, _RACE_KEY, body, present=True)
+        with listening(box, steps.append):
+            assert await box.provider.copy(_RACE_KEY, target) is True
+        endings = set()
+        for step in range(1, len(steps) + 1):
+            files = await reset_local(box, _RACE_KEY, body, present=True)
+            metadata = files[1].read_bytes()
+            with listening(box, _DeleteAfter(step, files)):
+                copied, raised = await outcome(box.provider.copy(_RACE_KEY, target))
+            if raised is None:
+                assert copied is True, step
+                assert (copy.read_bytes(), sidecar.read_bytes()) == (body, metadata), step
+            else:
+                assert isinstance(raised, NotFoundError), (step, raised)
+                assert not copy.exists() and not sidecar.exists(), step
+            endings.add(raised is None)
+        assert endings == {True, False}  # the delete landed on both sides of the copy
+
+
+# invariant [TESTED; one case]: copy writes the destination key it was given or nothing. A
+# destination that names an existing directory is refused; it used to receive the source under
+# the source's own name inside that directory, replacing whatever object had that key.
+async def test_local_copy_never_writes_a_key_it_was_not_given() -> None:
+    with _sandbox() as box, capture_logs():
+        await box.provider.upload(b"new", "a.txt", None, "text/plain")
+        await box.provider.upload(b"old", "d/a.txt")
+        before = _files_under(box.root)
+
+        _, raised = await outcome(box.provider.copy("a.txt", "d"))
+
+        assert isinstance(raised, StorageError) and not isinstance(raised, NotFoundError)
+        assert _files_under(box.root) == before
+        assert await box.provider.download("d/a.txt") == b"old"
+
+
+# invariant [TESTED; every public async method read from the class, one nested key, object
+# there]: provider code makes no path-based file-system call on the event-loop thread at all.
+# _safe_path used to resolve the key with Path.resolve() (lstat/stat per path component) there;
+# 4063c0e had moved every other blocking call to a thread.
+# real: LocalProvider on a real directory, nothing modelled
 async def test_local_provider_makes_no_file_system_call_on_the_event_loop() -> None:
     with local_sandbox() as box, capture_logs():
         for name in public_async_methods(LocalProvider):

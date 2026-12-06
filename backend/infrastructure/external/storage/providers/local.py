@@ -12,7 +12,7 @@ from typing import Any, AsyncIterator, Optional
 
 import aiofiles
 import aiofiles.os
-from anyio import to_thread
+from anyio import CancelScope, to_thread
 
 from core.logging_config import get_logger
 
@@ -35,7 +35,11 @@ def _scan_local_files(
         rel_key = str(path.relative_to(base_path))
         if clean_prefix and not rel_key.startswith(clean_prefix):
             continue
-        found.append((path, rel_key, path.stat()))
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            continue  # is_file 之后被并发删除：不在结果里
+        found.append((path, rel_key, stat))
         if len(found) >= limit:
             break
     return found
@@ -66,18 +70,30 @@ class LocalProvider(AdvancedStorageProvider):
         """Upload file to local storage."""
         try:
             # Validate and build safe path
-            file_path = self._safe_path(key)
+            file_path = await self._resolve_key(key)
 
             # 阻塞的目录创建离开事件循环（与 S3/OSS provider 同纪律）
             await to_thread.run_sync(partial(file_path.parent.mkdir, parents=True, exist_ok=True))
 
-            # Write file
-            async with aiofiles.open(file_path, "wb") as f:
-                await f.write(file)
+            opened = False
+            try:
+                # Write file
+                async with aiofiles.open(file_path, "wb") as f:
+                    opened = True
+                    await f.write(file)
 
-            # Store metadata if provided
-            if metadata or content_type:
-                await self._save_metadata(file_path, metadata, content_type)
+                # Store metadata if provided
+                if metadata or content_type:
+                    await self._save_metadata(file_path, metadata, content_type)
+            except BaseException:
+                # 失败的上传不留东西。数据文件一旦被本次调用创建（或截断），之后的任何失败
+                # ——写不完、sidecar 写不下（文件名加 ".meta" 超过文件系统的名字长度上限）、
+                # 请求被取消——都把数据文件和 sidecar 清掉；open 本身失败时没动过任何东西，不清。
+                # shield：取消作用域会把清理里的 await 接着取消掉，清到一半就停
+                if opened:
+                    with CancelScope(shield=True):
+                        await self._discard_failed_upload(file_path)
+                raise
 
             # Calculate ETag（全缓冲 md5 是 CPU-bound，卸载线程池）
             etag = await to_thread.run_sync(
@@ -105,7 +121,7 @@ class LocalProvider(AdvancedStorageProvider):
     async def download(self, key: str) -> bytes:
         """Download file from local storage."""
         try:
-            file_path = self._safe_path(key)
+            file_path = await self._resolve_key(key)
 
             # 不做 exists 预检：那是多一次线程跳 + TOCTOU，
             # open 本身就会用 FileNotFoundError 给出答案
@@ -125,7 +141,7 @@ class LocalProvider(AdvancedStorageProvider):
     async def stream_download(self, key: str, chunk_size: int = 8192) -> AsyncIterator[bytes]:
         """Stream download file from local storage."""
         try:
-            file_path = self._safe_path(key)
+            file_path = await self._resolve_key(key)
 
             # 同 download：省掉 exists 预检，由 open 的 FileNotFoundError 判定
             async with aiofiles.open(file_path, "rb") as f:
@@ -145,15 +161,18 @@ class LocalProvider(AdvancedStorageProvider):
     async def delete(self, key: str) -> bool:
         """Delete file from local storage."""
         try:
-            file_path = self._safe_path(key)
+            file_path = await self._resolve_key(key)
 
             if await aiofiles.os.path.exists(file_path):
-                await aiofiles.os.remove(file_path)
+                try:
+                    await aiofiles.os.remove(file_path)
+                except FileNotFoundError:
+                    # 预检之后被并发删除先拿走了：和"本来就不存在"同样作答
+                    return False
 
-                # Also remove metadata file if exists
-                meta_path = self._metadata_path(file_path)
-                if await aiofiles.os.path.exists(meta_path):
-                    await aiofiles.os.remove(meta_path)
+                # Also remove metadata file if exists（可能本来就没有，也可能被并发删除先拿走）
+                with contextlib.suppress(FileNotFoundError):
+                    await aiofiles.os.remove(self._metadata_path(file_path))
 
                 logger.info("Deleted from local storage", key=key)
                 return True
@@ -166,10 +185,11 @@ class LocalProvider(AdvancedStorageProvider):
     async def exists(self, key: str) -> bool:
         """Check if file exists in local storage."""
         try:
-            file_path = self._safe_path(key)
+            file_path = await self._resolve_key(key)
             return await aiofiles.os.path.isfile(file_path)
-        except (OSError, StorageError) as exc:
-            # 非法 key（路径穿越）或文件系统错误都按"不存在"处理，但留痕
+        except (OSError, ValueError, StorageError) as exc:
+            # 非法 key（路径穿越、含 NUL 时 resolve 抛 ValueError）或文件系统错误
+            # 都按"不存在"处理，但留痕
             logger.debug("local_exists_check_failed", key=key, error=str(exc))
             return False
 
@@ -181,35 +201,25 @@ class LocalProvider(AdvancedStorageProvider):
             # Clean prefix for comparison
             clean_prefix = prefix.lstrip("/") if prefix else ""
 
-            # Fast path: exact file
+            # 前缀按 key 的规则校验（越出存储根的前缀照旧拒绝）。前缀恰好是某个对象的 key 时
+            # 不单独返回它：同前缀的其他 key（"ab" 之于 "abc"）也得列出来
             if clean_prefix:
-                candidate = self._safe_path(clean_prefix)
-                if await aiofiles.os.path.isfile(candidate):
-                    stat = await aiofiles.os.stat(candidate)
-                    meta = await self._load_metadata(candidate)
-                    key = str(candidate.relative_to(self.base_path))
-                    return [
-                        StorageObject(
-                            key=key,
-                            size=stat.st_size,
-                            etag=await self._calculate_etag(candidate),
-                            last_modified=datetime.fromtimestamp(stat.st_mtime),
-                            content_type=(
-                                meta.get("content_type") if meta else self._guess_content_type(key)
-                            ),
-                        )
-                    ]
+                await self._resolve_key(clean_prefix)
 
-            # General path: rglob 全目录遍历是无界阻塞 IO，整体卸载线程池
+            # rglob 全目录遍历是无界阻塞 IO，整体卸载线程池
             for path, key, stat in await to_thread.run_sync(
                 _scan_local_files, self.base_path, clean_prefix, limit
             ):
                 meta = await self._load_metadata(path)
+                try:
+                    etag = await self._calculate_etag(path)
+                except FileNotFoundError:
+                    continue  # 扫描之后被并发删除：不在结果里
                 objects.append(
                     StorageObject(
                         key=key,
                         size=stat.st_size,
-                        etag=await self._calculate_etag(path),
+                        etag=etag,
                         last_modified=datetime.fromtimestamp(stat.st_mtime),
                         content_type=(
                             meta.get("content_type") if meta else self._guess_content_type(key)
@@ -225,7 +235,7 @@ class LocalProvider(AdvancedStorageProvider):
     async def get_metadata(self, key: str) -> StorageMetadata:
         """Get file metadata from local storage."""
         try:
-            file_path = self._safe_path(key)
+            file_path = await self._resolve_key(key)
 
             if not await aiofiles.os.path.exists(file_path):
                 raise NotFoundError(f"File not found: {key}")
@@ -241,6 +251,9 @@ class LocalProvider(AdvancedStorageProvider):
                 custom_metadata=meta.get("metadata", {}) if meta else {},
             )
 
+        except FileNotFoundError as e:
+            # 预检之后对象被并发删除（stat / 读内容时才发现）：和"本来就不存在"同样作答
+            raise NotFoundError(f"File not found: {key}") from e
         except NotFoundError:
             raise
         except Exception as e:
@@ -267,7 +280,7 @@ class LocalProvider(AdvancedStorageProvider):
             url = f"{self.config.public_base_url}/{key}"
         else:
             # For local storage without public URL, return file:// URL
-            file_path = self._safe_path(key)
+            file_path = await self._resolve_key(key)
             url = file_path.as_uri()
 
         return PresignedRequest(url=url, method=method, expires_in=expires_in)
@@ -275,25 +288,37 @@ class LocalProvider(AdvancedStorageProvider):
     async def copy(self, source_key: str, dest_key: str) -> bool:
         """Copy file within local storage."""
         try:
-            source_path = self._safe_path(source_key)
-            dest_path = self._safe_path(dest_key)
+            source_path = await self._resolve_key(source_key)
+            dest_path = await self._resolve_key(dest_key)
 
             if not await aiofiles.os.path.exists(source_path):
                 raise NotFoundError(f"Source file not found: {source_key}")
 
             # 整对象拷贝（≤100MB）是阻塞 IO，整体卸载线程池
             def _copy() -> None:
+                # 源对象可能在拷贝途中被并发删除（先删数据、后删 sidecar）。结果只能是两种：
+                # "源不存在"且目标原封不动，或者数据和 sidecar 都到位。所以 sidecar 先读进内存；
+                # copyfile 先打开源再建目标（打不开就什么都不写），打开之后内容走文件描述符，
+                # 源被删掉也能拷完；属性（mtime 等）随后尽力而为
+                try:
+                    meta = self._metadata_path(source_path).read_bytes()
+                except FileNotFoundError:
+                    meta = None
                 dest_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source_path, dest_path)
-                source_meta = self._metadata_path(source_path)
-                if source_meta.exists():
-                    shutil.copy2(source_meta, self._metadata_path(dest_path))
+                shutil.copyfile(source_path, dest_path)
+                with contextlib.suppress(FileNotFoundError):
+                    shutil.copystat(source_path, dest_path)
+                if meta is not None:
+                    self._metadata_path(dest_path).write_bytes(meta)
 
             await to_thread.run_sync(_copy)
 
             logger.info("Copied in local storage", source=source_key, dest=dest_key)
             return True
 
+        except FileNotFoundError as e:
+            # 预检之后源对象被并发删除：和"本来就不存在"同样作答
+            raise NotFoundError(f"Source file not found: {source_key}") from e
         except NotFoundError:
             raise
         except Exception as e:
@@ -302,8 +327,8 @@ class LocalProvider(AdvancedStorageProvider):
     async def move(self, source_key: str, dest_key: str) -> bool:
         """Move file within local storage."""
         try:
-            source_path = self._safe_path(source_key)
-            dest_path = self._safe_path(dest_key)
+            source_path = await self._resolve_key(source_key)
+            dest_path = await self._resolve_key(dest_key)
 
             if not await aiofiles.os.path.exists(source_path):
                 raise NotFoundError(f"Source file not found: {source_key}")
@@ -314,13 +339,18 @@ class LocalProvider(AdvancedStorageProvider):
                 shutil.move(str(source_path), str(dest_path))
                 source_meta = self._metadata_path(source_path)
                 if source_meta.exists():
-                    shutil.move(str(source_meta), str(self._metadata_path(dest_path)))
+                    # 源对象被并发删除时，sidecar 可能在上面这次检查之后消失
+                    with contextlib.suppress(FileNotFoundError):
+                        shutil.move(str(source_meta), str(self._metadata_path(dest_path)))
 
             await to_thread.run_sync(_move)
 
             logger.info("Moved in local storage", source=source_key, dest=dest_key)
             return True
 
+        except FileNotFoundError as e:
+            # 预检之后源对象被并发删除：和"本来就不存在"同样作答
+            raise NotFoundError(f"Source file not found: {source_key}") from e
         except NotFoundError:
             raise
         except Exception as e:
@@ -384,20 +414,25 @@ class LocalProvider(AdvancedStorageProvider):
     ) -> UploadResult:
         """Complete multipart upload (move temp file to final location)."""
         temp_path = self._multipart_temp_path(upload_id)
-        final_path = self._safe_path(key)
+        final_path = await self._resolve_key(key)
 
-        # 落盘移动 + stat 是阻塞 IO，整体卸载线程池
-        def _finalize():
+        # 大小和 etag 在移动之前从临时文件取：落盘之后对象随时可能被并发删除，
+        # 那时再去读最终路径会以 FileNotFoundError 收场
+        etag = await self._calculate_etag(temp_path)
+
+        # stat + 落盘移动是阻塞 IO，整体卸载线程池
+        def _finalize() -> int:
+            size = temp_path.stat().st_size
             final_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(temp_path), str(final_path))
-            return final_path.stat()
+            return size
 
-        stat = await to_thread.run_sync(_finalize)
+        size = await to_thread.run_sync(_finalize)
 
         return UploadResult(
             key=key,
-            etag=await self._calculate_etag(final_path),
-            size=stat.st_size,
+            etag=etag,
+            size=size,
             content_type=self._guess_content_type(key),
             url=self.public_url(key) if self.config.public_base_url else None,
         )
@@ -431,7 +466,7 @@ class LocalProvider(AdvancedStorageProvider):
     async def create_directory(self, path: str) -> bool:
         """Create directory in local storage."""
         try:
-            dir_path = self._safe_path(path)
+            dir_path = await self._resolve_key(path)
             await to_thread.run_sync(partial(dir_path.mkdir, parents=True, exist_ok=True))
             return True
         except Exception as e:
@@ -440,7 +475,7 @@ class LocalProvider(AdvancedStorageProvider):
     async def delete_directory(self, path: str, recursive: bool = False) -> bool:
         """Delete directory from local storage."""
         try:
-            dir_path = self._safe_path(path)
+            dir_path = await self._resolve_key(path)
 
             # rmtree 递归删除是阻塞 IO，整体卸载线程池
             def _remove() -> bool:
@@ -482,6 +517,24 @@ class LocalProvider(AdvancedStorageProvider):
             raise ValidationError(f"Invalid path: {key}")
 
         return path
+
+    async def _resolve_key(self, key: str) -> Path:
+        """``_safe_path`` 的异步入口，协程里一律走这里。
+
+        ``resolve()`` 对路径的每一级做 lstat，是阻塞 IO，放到线程池里做；
+        校验本身不变（解析软链接后仍须落在存储根之内）。
+        """
+        return await to_thread.run_sync(self._safe_path, key)
+
+    async def _discard_failed_upload(self, file_path: Path) -> None:
+        """Best-effort 清掉一次失败上传写下的数据文件和 sidecar；清不掉只告警，不掩盖原始异常。"""
+        for leftover in (file_path, self._metadata_path(file_path)):
+            try:
+                await aiofiles.os.remove(leftover)
+            except FileNotFoundError:
+                continue
+            except Exception as exc:
+                logger.warning("local_upload_cleanup_failed", path=str(leftover), error=str(exc))
 
     def _multipart_temp_path(self, upload_id: str) -> Path:
         """分片上传的临时文件，只能是 ``.uploads/`` 里面的文件。

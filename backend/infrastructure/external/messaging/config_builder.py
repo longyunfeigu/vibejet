@@ -75,7 +75,8 @@ def messaging_config_from_settings(ks: KafkaSettingsLike) -> MessagingConfig:
 
     The function performs a simple field mapping. It assumes `ks` exposes
     attributes listed in KafkaSettingsLike and does not import from core.
-    Raises ValueError for a provider other than "kafka".
+    Raises ValueError for a provider other than "kafka", and for retry suffixes that cannot
+    be told apart (see _require_distinct_retry_topics).
     """
 
     if ks.provider != "kafka":
@@ -127,6 +128,7 @@ def messaging_config_from_settings(ks: KafkaSettingsLike) -> MessagingConfig:
         except ValueError:
             continue
     retry = RetryConfig(layers=layers or RetryConfig().layers, dlq_suffix=ks.retry_dlq_suffix)
+    _require_distinct_retry_topics(retry)
 
     kafka = KafkaConfig(
         bootstrap_servers=ks.bootstrap_servers,
@@ -142,6 +144,26 @@ def messaging_config_from_settings(ks: KafkaSettingsLike) -> MessagingConfig:
         kafka=kafka,
         retry=retry,
     )
+
+
+def _require_distinct_retry_topics(retry: RetryConfig) -> None:
+    """Refuse retry suffixes that RetryPolicy cannot tell apart.
+
+    RetryPolicy recognises a retry topic by its ending, trying the layers in order and the
+    DLQ suffix last. When a topic of a later step also ends in an earlier step's suffix
+    (the same suffix twice, or "retry" before "slow.retry") the later step is taken for the
+    earlier one, and a failing record never reaches the DLQ: it cycles on one retry topic,
+    or moves to ever longer topic names.
+    """
+    chain = [layer.suffix for layer in retry.layers] + [retry.dlq_suffix]
+    for later, suffix in enumerate(chain):
+        for earlier in chain[:later]:
+            if f".{suffix}".endswith(f".{earlier}"):
+                raise ValueError(
+                    f"KAFKA__RETRY_LAYERS / KAFKA__RETRY_DLQ_SUFFIX: a topic ending in"
+                    f" '.{suffix}' also ends in the earlier '.{earlier}', so the two retry"
+                    " steps cannot be told apart; rename one, or list the longer suffix first"
+                )
 
 
 __all__ = ["messaging_config_from_settings", "KafkaSettingsLike"]

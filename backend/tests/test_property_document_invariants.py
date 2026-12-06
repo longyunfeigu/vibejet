@@ -1,6 +1,7 @@
-"""Implicit invariants of the document parsing module: proved, sampled, or broken.
+"""Implicit invariants of the document parsing module: proved or sampled.
 
-Every test names one invariant and the strongest status it can honestly carry:
+Every test names one invariant and the strongest status it can honestly carry (a qualifier after
+a semicolon says what the test does not establish, e.g. "not run against PostgreSQL here"):
 
 - PROVED-EXHAUSTIVE: the real code runs on every element of a finite domain that is read from
   the code itself and is complete (the status set, the router, the provider package, ...).
@@ -10,10 +11,6 @@ Every test names one invariant and the strongest status it can honestly carry:
 - TESTED: evidence, not proof. Either Hypothesis sampling, or "TESTED; exhaustive over ..."
   when every element of a domain is run but part of that domain is listed or bounded by hand
   in this file (worker outcomes, two claim ages, one argument set per method).
-- COUNTEREXAMPLE: the invariant is false today. The test asserts the invariant and is a strict
-  xfail, so the suite stays green and turns red the day the code is fixed. A qualifier after
-  the semicolon says what the witness does not establish ("unverified on PostgreSQL") or what
-  it takes to meet it in production ("latent, ...").
 """
 
 from __future__ import annotations
@@ -25,6 +22,7 @@ import functools
 import importlib.util
 import inspect
 import io
+import json
 import pkgutil
 import re
 import sys
@@ -55,13 +53,15 @@ from alembic.operations import Operations
 from alembic.script import ScriptDirectory
 from api.dependencies import get_current_user, get_document_service, get_storage_port
 from api.routes.documents import router as documents_router
-from application.dto import CreateDocumentDTO, UserDTO
+from application.dto import MAX_JSON_DEPTH, CreateDocumentDTO, DocumentDTO, RequestDTO, UserDTO
 from application.ports.document_parser import (
     DocumentParserError,
     DocumentParserPort,
     ParsedDocument,
+    UnavailableDocumentParser,
 )
 from application.services.document_service import DocumentApplicationService
+from application.utils.storable import storable_json, storable_text
 from core.config import DocumentSettings
 from core.config import settings as app_settings
 from core.exceptions import register_exception_handlers
@@ -93,20 +93,6 @@ API = "/api/v1"
 requires_markitdown = pytest.mark.skipif(
     importlib.util.find_spec("markitdown") is None, reason="documents extra not installed"
 )
-
-
-class _Violated(AssertionError):
-    """The invariant under test is false. Raised by _holds() and by nothing else."""
-
-
-def _holds(invariant: bool, witness: object = None) -> None:
-    """Final check of a counterexample test.
-
-    The xfail markers accept only _Violated, so a counterexample test that breaks for any other
-    reason (a renamed helper, a failing setup assertion) is a real failure, not a silent xfail.
-    """
-    if not invariant:
-        raise _Violated(repr(witness))
 
 
 def _stale_after() -> int:
@@ -415,15 +401,8 @@ def test_default_parser_timeouts_are_below_the_stale_threshold() -> None:
     assert defaults.max_parse_bytes > 0
 
 
-# invariant [COUNTEREXAMPLE; latent, needs an operator to configure such values]: the settings
-# refuse values that defeat the claim protocol
-# (a parser timeout that is not below the stale threshold; a negative stale threshold).
-@pytest.mark.xfail(
-    strict=True,
-    raises=_Violated,
-    reason="counterexample: DocumentSettings accepts markitdown_timeout >= parsing_stale_seconds "
-    "and negative thresholds; nothing validates the documented 'must be smaller' rule",
-)
+# invariant [TESTED; two values picked by hand]: the settings refuse values that defeat the claim
+# protocol (a parser timeout that is not below the stale threshold; a negative stale threshold).
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -432,13 +411,59 @@ def test_default_parser_timeouts_are_below_the_stale_threshold() -> None:
     ],
     ids=["timeout-equals-stale-threshold", "negative-stale-threshold"],
 )
-def test_counterexample_settings_accept_values_that_defeat_the_claim(overrides: dict) -> None:
-    try:
-        accepted: DocumentSettings | None = DocumentSettings(**overrides)
-    except ValueError:
-        accepted = None
+def test_settings_refuse_values_that_defeat_the_claim(overrides: dict) -> None:
+    with pytest.raises(ValueError):
+        DocumentSettings(**overrides)
 
-    _holds(accepted is None, accepted)
+
+# invariant [TESTED]: the settings load exactly when the parser in use gives up before its claim
+# can be declared stale: its timeout is below the threshold, or the threshold is 0 (stale
+# recovery is off, so no claim is ever overtaken). The timeout of the parser that is not in use
+# is not looked at: nobody waits on it.
+@settings(max_examples=60)
+@given(
+    parser=st.sampled_from(["markitdown", "textin"]),
+    markitdown_timeout=st.integers(1, 4),
+    textin_timeout=st.integers(1, 4),
+    stale_after=st.integers(-2, 5),
+)
+def test_settings_load_exactly_when_the_parser_in_use_gives_up_before_its_claim_goes_stale(
+    parser: str, markitdown_timeout: int, textin_timeout: int, stale_after: int
+) -> None:
+    in_use = {"markitdown": markitdown_timeout, "textin": textin_timeout}[parser]
+    try:
+        DocumentSettings(
+            parser=parser,
+            textin_app_id="id",
+            textin_secret_code="s",
+            markitdown_timeout=markitdown_timeout,
+            textin_timeout=textin_timeout,
+            parsing_stale_seconds=stale_after,
+        )
+        loaded = True
+    except ValueError:
+        loaded = False
+
+    assert loaded == (stale_after == 0 or in_use < stale_after)
+
+
+# invariant [TESTED; one document, one claim as old as the clock allows]: with a stale threshold
+# of 0 a reparse never takes over a claim, however old (what "0 = no stale recovery" promises).
+async def test_a_stale_threshold_of_zero_never_recovers_a_claim(sqlite_engine) -> None:
+    async with sqlite_engine(_documents_metadata()) as engine:
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        long_ago = datetime(2000, 1, 1, tzinfo=timezone.utc)
+        seeded = await _seed_document(
+            sessions, status="parsing", created_at=long_ago, updated_at=long_ago
+        )
+        claimed = await _stored(sessions, seeded.id)
+        never_stale = mock.patch.object(app_settings.document, "parsing_stale_seconds", 0)
+        with never_stale, pytest.raises(DocumentAlreadyProcessingException):
+            await _service(sessions, parser=_Untouchable()).reset_for_reparse(
+                claimed.id, owner_id=OWNER
+            )
+
+        assert await _stored(sessions, claimed.id) == claimed
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -468,6 +493,8 @@ def _entity(status: str, *, claim_age: float) -> Document:
         file_asset_id=1,
         status=status,
         content_md="# old" if status == "ready" else None,
+        parser="old" if status in {"ready", "failed"} else None,
+        metadata={"pages": 3} if status == "ready" else {},
         error_code="document.parse.old" if status == "failed" else None,
         error_message="old failure" if status == "failed" else None,
         created_at=now - timedelta(days=1),
@@ -492,6 +519,7 @@ def _check_entity_call(status: str, stale: bool, method: str) -> None:
         assert doc.status != "parsing"  # the claim has no entity method; only the repository
     if method == "reset_for_reparse":
         assert (doc.content_md, doc.error_code, doc.error_message) == (None, None, None)
+        assert (doc.parser, doc.metadata) == (None, {})
     if method == "mark_ready":
         assert (doc.content_md, doc.error_code, doc.error_message) == ("# new", None, None)
 
@@ -648,6 +676,8 @@ def _check_shape(row: Document) -> None:
     assert artifacts == expected.get(row.status, (False, False, False)), row
     if row.status in expected:
         assert row.parser is not None
+    else:  # waiting for a round or inside one: nothing an earlier round produced is left
+        assert (row.parser, row.metadata) == (None, {}), row
 
 
 def _expected_phase(phase: str, operation: str) -> str:
@@ -700,7 +730,7 @@ async def _check_step(world: _Sequential, source_id: int, operation: str) -> int
 # the reachable rows (breadth-first to a fixpoint, real service + SQLite):
 #   - the transition relation is exactly the documented machine (_expected_phase);
 #   - every reachable row is well-formed: ready has a body and no error, failed has an error
-#     and no body, pending/parsing have neither;
+#     and no body, pending/parsing have neither, and no parser name or metadata either;
 #   - ready/failed/parsing are untouched by duplicate workers; `deleted` absorbs everything;
 #   - every status of the entity is reachable and nothing else is.
 # Bounds: sequential operations on one row; rows are identified by _shape (phase, status and
@@ -1072,12 +1102,14 @@ async def test_model_queued_duplicate_workers_parse_exactly_once(sqlite_engine, 
 
 
 _SAFE_CASTS = {
-    # id: (initial status, cast, whether at most one worker may ever be parsing)
-    "worker-vs-delete": ("pending", "WD", True),
-    "reparse-vs-delete": ("ready", "RD", True),
-    "reparse-vs-worker": ("pending", "WR", False),  # False: see the counterexample below
-    "two-reparses": ("ready", "RR", False),
-    "stale-recovery-vs-zombie": ("pending", "WTR", False),  # False by design: zombie + new worker
+    # id: (initial status, cast, whether at most one worker may ever be parsing,
+    #      whether some schedule turns the result of a claim holder away)
+    "worker-vs-delete": ("pending", "WD", True, True),
+    "reparse-vs-delete": ("ready", "RD", True, True),
+    "reparse-vs-worker": ("pending", "WR", True, False),
+    "two-reparses": ("ready", "RR", True, False),
+    # not exclusive by design: the zombie and the worker of the recovered round overlap
+    "stale-recovery-vs-zombie": ("pending", "WTR", False, True),
 }
 
 
@@ -1088,19 +1120,24 @@ _SAFE_CASTS = {
 #   - soft delete is final: no late write un-deletes the row (5915e48), and a deleted document
 #     is never claimed afterwards;
 #   - every claim parses once and stores at most once; when all actors are done the document is
-#     ready or failed (or deleted), never left pending or parsing.
+#     ready or failed (or deleted), never left pending or parsing;
+#   - only a delete or a stale recovery takes a claim away: in the casts without either, at most
+#     one worker is parsing at any time and every claim stores its result.
 # Bounds: the casts listed (<= 3 actors, one document); yield points at repository calls; the
 # parser always returns (worker crashes are covered sequentially in section 3).
-@pytest.mark.parametrize("initial, cast, exclusive", _SAFE_CASTS.values(), ids=_SAFE_CASTS.keys())
+@pytest.mark.parametrize(
+    "initial, cast, exclusive, overtaken", _SAFE_CASTS.values(), ids=_SAFE_CASTS.keys()
+)
 async def test_model_results_and_deletes_survive_every_interleaving(
-    sqlite_engine, initial: str, cast: str, exclusive: bool
+    sqlite_engine, initial: str, cast: str, exclusive: bool, overtaken: bool
 ) -> None:
     async with _model(sqlite_engine) as model:
         runs = await _every_schedule(model, initial, cast)
 
     assert len(runs) >= 6
-    # Not vacuous: in some schedule a worker held a claim and its result was turned away.
-    assert any(set(run.claims) - set(run.stored) for run in runs)
+    # Where a claim can be taken away, some schedule did turn a claim holder's result away (the
+    # checks are not vacuous); where it cannot, no schedule did.
+    assert any(set(run.claims) - set(run.stored) for run in runs) == overtaken
     assert not exclusive or all(run.most_working <= 1 for run in runs)
 
 
@@ -1116,22 +1153,27 @@ async def test_sampled_schedules_of_a_larger_cast_stay_safe(sqlite_engine, picks
         await model.play("pending", "WRRDT", choose)
 
 
-# invariant [COUNTEREXAMPLE; a race: found by the scheduler on SQLite, where a request's read and
-# its write are separate steps; unverified on PostgreSQL]: without stale recovery, at most one
-# worker parses a document at a time (the promise of a6bafb6: no double parse, no double TextIn
-# bill).
-@pytest.mark.xfail(
-    strict=True,
-    raises=_Violated,
-    reason="counterexample: reset_for_reparse writes back a stale snapshot (status=pending) over "
-    "a claim made between its read and its write; a second worker then claims and parses too",
-)
-async def test_counterexample_reparse_racing_a_claim_runs_two_parsers(sqlite_engine) -> None:
+# invariant [PROVED-MODEL; on SQLite, not run against PostgreSQL here]: without stale recovery,
+# at most one worker parses a document at a time (the promise of a6bafb6: no double parse, no
+# double TextIn bill), also when the claim lands between a reparse request's read and its write.
+# The request's write is conditional on the row still being what it read, so it does not land;
+# the request reads again, finds the fresh claim and is refused.
+# Bounds: one queued worker and one reparse request on one pending document; yield points at
+# repository calls.
+async def test_model_a_reparse_never_takes_over_a_claim_made_while_it_decides(
+    sqlite_engine,
+) -> None:
     async with _model(sqlite_engine) as model:
         runs = await _every_schedule(model, "pending", "WR")
 
     doubled = sorted((run.schedule for run in runs if run.most_working > 1), key=len)
-    _holds(not doubled, f"{len(doubled)}/{len(runs)} schedules, shortest first: {doubled[:1]}")
+    assert not doubled, f"{len(doubled)}/{len(runs)} schedules, shortest first: {doubled[:1]}"
+    # Not vacuous: the explorer did put the claim between the request's read and its write. There
+    # the claim stands and its result is stored; the request is refused, or, when the worker
+    # finished before the request looked again, starts the next round after it.
+    raced = [run for run in runs if run.schedule[:3] == ["R1", "W0", "R1"]]
+    assert all(run.claims[0] == "W0" == run.stored[0] for run in raced)
+    assert {tuple(run.claims) for run in raced} == {("W0",), ("W0", "R1")}
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -1139,15 +1181,10 @@ async def test_counterexample_reparse_racing_a_claim_runs_two_parsers(sqlite_eng
 # ════════════════════════════════════════════════════════════════════
 
 
-def _app(service: Any, *, user_id: int | None, expect_500: bool = False) -> FastAPI:
+def _app(service: Any, *, user_id: int | None) -> FastAPI:
     """The documents router as main.py mounts it; ``user_id=None`` keeps the real auth gate."""
     app = FastAPI()
-    if expect_500:
-        # DEBUG console logging spends seconds drawing every unhandled traceback: mute that log.
-        with mock.patch("core.exceptions.get_logger"):
-            register_exception_handlers(app)
-    else:
-        register_exception_handlers(app)
+    register_exception_handlers(app)
     app.include_router(documents_router, prefix=API)
     app.dependency_overrides[get_document_service] = lambda: service
     if user_id is not None:
@@ -1295,34 +1332,77 @@ async def test_out_of_range_integers_are_refused_at_the_route(sqlite_engine) -> 
             assert filters == [422, 200]
 
 
-# invariant [COUNTEREXAMPLE; latent, only on an install without the documents extra and with
+_ROUTES_THAT_QUEUE_A_PARSE = {
+    ("POST", f"{API}/documents"),
+    ("POST", f"{API}/documents/{{document_id}}/reparse"),
+}
+
+
+# invariant [TESTED; exhaustive over every documents route (read off the router), with the two
+# that queue a parse listed by hand above; one install: no documents extra and
 # DOCUMENT__REQUIRED=false]: an optional capability that is not available answers 503 (the rule
-# pinned for LLM/OAuth in tests/test_service_unavailable.py), and never takes reads down with it.
-@pytest.mark.xfail(
-    strict=True,
-    raises=_Violated,
-    reason="counterexample: when the parser cannot be built (documents extra missing, "
-    "DOCUMENT__REQUIRED=false) every documents route, reads included, answers 500 instead of 503",
-)
-async def test_counterexample_unavailable_parser_makes_every_route_a_500() -> None:
-    app = _app(None, user_id=OWNER, expect_500=True)
-    del app.dependency_overrides[get_document_service]  # the real composition root
-    app.dependency_overrides[get_storage_port] = lambda: _Untouchable()
+# pinned for LLM/OAuth in tests/test_service_unavailable.py) on the routes that need it, before
+# anything is written, and never takes the other routes down with it: what was parsed earlier
+# stays listable, readable and deletable. Through the real composition root, on SQLite.
+async def test_an_unavailable_parser_is_a_503_where_a_parse_is_asked_for_and_nowhere_else(
+    sqlite_engine,
+) -> None:
+    async with sqlite_engine(_documents_metadata()) as engine:
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        asset = await _seed_asset(sessions)
+        seeded = await _seed_document(
+            sessions, file_asset_id=asset.id, status="ready", content_md="# body", parser="p"
+        )
+        parsed = await _stored(sessions, seeded.id)
+        app = _app(None, user_id=OWNER)
+        del app.dependency_overrides[get_document_service]  # the real composition root
+        app.dependency_overrides[get_storage_port] = lambda: _Untouchable()
 
-    with ExitStack() as stack:
-        stack.enter_context(_configured_parser("markitdown"))
-        stack.enter_context(mock.patch.object(parsing, "_parser", None))
-        # What a base install without the optional documents extra looks like to the import.
-        stack.enter_context(mock.patch.dict(sys.modules, {"markitdown": None}))
-        async with _client(app) as client:
-            answers = {
-                f"{method} {template}": (
-                    await client.request(method, template.format(document_id=1), json={})
-                ).status_code
-                for method, template in _routes()
-            }
+        answers: dict[tuple[str, str], int] = {}
+        with ExitStack() as stack:
+            stack.enter_context(_configured_parser("markitdown"))
+            stack.enter_context(mock.patch.object(parsing, "_parser", None))
+            # What a base install without the optional documents extra looks like to the import.
+            stack.enter_context(mock.patch.dict(sys.modules, {"markitdown": None}))
+            on_sqlite = functools.partial(SQLAlchemyUnitOfWork, sessions)
+            stack.enter_context(mock.patch("api.dependencies.SQLAlchemyUnitOfWork", on_sqlite))
+            async with _client(app) as client:
+                # the delete goes last: every other route is asked while the document is there
+                for route in sorted(_routes(), key=lambda route: route[0] == "DELETE"):
+                    method, template = route
+                    answer = await client.request(
+                        method,
+                        template.format(document_id=parsed.id),
+                        json={"file_asset_id": asset.id},
+                    )
+                    answers[route] = answer.status_code
+                    if answer.status_code != 200:
+                        assert answer.json()["code"] == BusinessCode.SERVICE_UNAVAILABLE, route
+                        assert await _stored(sessions, parsed.id) == parsed  # nothing written
+        async with sessions() as session:
+            rows = await session.scalar(sa.select(sa.func.count()).select_from(DocumentModel))
 
-    _holds(set(answers.values()) == {503}, answers)
+    assert set(answers) == set(_routes()) and rows == 1  # and no document was created
+    assert dict.fromkeys(_ROUTES_THAT_QUEUE_A_PARSE, 503) == {
+        route: status for route, status in answers.items() if status != 200
+    }, answers
+
+
+# invariant [TESTED; one document]: a worker that finds the parser unavailable (queued before the
+# parser went away, or by a caller that skipped the check above) fails its document instead of
+# leaving it claimed.
+async def test_a_worker_without_a_parser_fails_its_document(sqlite_engine) -> None:
+    async with sqlite_engine(_documents_metadata()) as engine:
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        asset = await _seed_asset(sessions)
+        queued = await _seed_document(sessions, file_asset_id=asset.id)
+
+        service = _service(sessions, parser=UnavailableDocumentParser())
+        await service.process_document(queued.id)
+        row = await _stored(sessions, queued.id)
+
+    assert (row.status, row.error_code) == ("failed", "document.parse.internal_error")
+    _check_shape(row)
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -1559,46 +1639,63 @@ async def test_textin_maps_every_well_formed_response_to_markdown_or_a_parser_er
         await parser.aclose()
 
 
-# invariant [COUNTEREXAMPLE; latent, needs TextIn to answer outside its documented schema]:
-# whatever TextIn answers, parse() raises nothing but DocumentParserError (the law b76da8d
-# states for malformed responses).
-@pytest.mark.xfail(
-    strict=True,
-    raises=_Violated,
-    reason="counterexample: a 200 JSON object whose `result` or `markdown` has the wrong type "
-    "raises AttributeError; the service then records internal_error and loses the attribution",
-)
+# invariant [TESTED; two answers picked by hand]: a 200 JSON object whose `result` or `markdown`
+# has the wrong type is refused as textin_invalid_response, like any other malformed answer (the
+# law b76da8d states for malformed responses), not as an error that has lost its attribution.
 @pytest.mark.parametrize(
     "payload",
     [{"code": 200, "result": [0]}, {"code": 200, "result": {"markdown": 1}}],
     ids=["result-is-a-list", "markdown-is-a-number"],
 )
-async def test_counterexample_textin_wrong_typed_result_escapes_unattributed(payload) -> None:
+async def test_textin_wrong_typed_result_is_an_attributed_parser_error(payload) -> None:
     parser = _textin(lambda request: httpx.Response(200, json=payload))
-    escaped: Exception | None = None
     try:
-        await parser.parse(b"%PDF", filename="a.pdf")
-    except DocumentParserError:
-        pass
-    except Exception as exc:  # noqa: BLE001 - the escape is the finding
-        escaped = exc
+        with pytest.raises(DocumentParserError) as refusal:
+            await parser.parse(b"%PDF", filename="a.pdf")
     finally:
         await parser.aclose()
 
-    _holds(escaped is None, escaped)
+    assert refusal.value.code == "document.parse.textin_invalid_response"
 
 
-# invariant [COUNTEREXAMPLE]: DOCUMENT__MAX_PARSE_BYTES bounds what one parse holds in memory and
-# stores (the purpose of checking the size before download, b76da8d).
-@requires_markitdown
-@pytest.mark.xfail(
-    strict=True,
-    raises=_Violated,
-    reason="counterexample: the limit covers the upload only; markitdown unpacks archives, so a "
-    "zip well inside the limit becomes Markdown hundreds of times larger (measured with the real "
-    "converter: 49 KB -> 50 MB), all of it in memory and then in documents.content_md",
+_ANY_JSON = st.recursive(
+    st.none() | st.booleans() | st.integers(-9, 9) | st.floats(-9, 9) | st.text(max_size=6),
+    lambda inner: st.lists(inner, max_size=3) | st.dictionaries(st.text(max_size=3), inner),
+    max_leaves=6,
 )
-async def test_counterexample_parse_limit_does_not_bound_the_markdown(sqlite_engine) -> None:
+
+
+# invariant [TESTED]: whatever TextIn puts under `result` and `markdown` of a 200 answer, parse()
+# returns non-blank Markdown text or raises DocumentParserError with a known code; nothing else
+# gets out.
+@settings(max_examples=80)
+@given(result=_ANY_JSON, markdown=_ANY_JSON, wrap=st.booleans())
+async def test_textin_answers_of_any_type_end_in_markdown_or_a_parser_error(
+    result: Any, markdown: Any, wrap: bool
+) -> None:
+    payload = {"code": 200, "result": {"markdown": markdown} if wrap else result}
+    parser = _textin(lambda request: httpx.Response(200, json=payload))
+    try:
+        parsed = await parser.parse(b"%PDF", filename="a.pdf")
+    except DocumentParserError as exc:
+        assert exc.code in _literal_error_codes()
+    else:
+        assert isinstance(parsed.markdown, str) and parsed.markdown.strip()
+    finally:
+        await parser.aclose()
+
+
+# invariant [TESTED; one archive through the real converter]: DOCUMENT__MAX_PARSE_BYTES bounds
+# what one parse stores, not only what it downloads: markitdown unpacks archives, so a zip well
+# inside the limit becomes Markdown many times larger. Such a result is refused whole: the
+# document fails as too large, nothing of the Markdown is kept, nothing is truncated.
+# Not bounded, and not claimed: what the converter holds in memory while it runs. It returns the
+# whole text at once, so the service can only measure it afterwards; the conversion timeout is
+# the one thing that stops a conversion that grows without end.
+@requires_markitdown
+async def test_markdown_over_the_parse_limit_fails_the_document_and_is_not_stored(
+    sqlite_engine,
+) -> None:
     limit = 64 * 1024
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
@@ -1622,10 +1719,40 @@ async def test_counterexample_parse_limit_does_not_bound_the_markdown(sqlite_eng
             await _process_on_own_slots(service, created.id)
         row = await _stored(sessions, created.id)
 
-    assert row.status == "ready", row
-    _holds(
-        len(row.content_md or "") <= limit, {"upload": len(upload), "markdown": len(row.content_md)}
-    )
+    assert (row.status, row.error_code) == ("failed", "document.parse.too_large"), row
+    assert row.content_md is None and row.metadata == {}
+    assert row.error_message == "Parsed content too large"  # generic: no sizes, no paths
+
+
+# invariant [TESTED]: the limit counts the Markdown the way the column stores it, in UTF-8 bytes:
+# a result of exactly the limit is stored unchanged, one byte more is refused, and a limit of 0
+# switches the check off (as it does for the upload).
+@settings(max_examples=60, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    markdown=st.text(alphabet="aé中😀", min_size=1, max_size=6),
+    slack=st.integers(-2, 2),
+    limited=st.booleans(),
+)
+async def test_the_parse_limit_counts_the_markdown_in_utf8_bytes(
+    sqlite_engine, markdown: str, slack: int, limited: bool
+) -> None:
+    size = len(markdown.encode("utf-8"))
+    limit = max(1, size + slack) if limited else 0
+    parser = _ScriptedParser()
+    parser.outcome = ParsedDocument(markdown=markdown)
+    async with sqlite_engine(_documents_metadata()) as engine:
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        asset = await _seed_asset(sessions)
+        queued = await _seed_document(sessions, file_asset_id=asset.id)
+        service = _service(sessions, parser=parser, storage=_Storage(b"x"))
+        with mock.patch.object(app_settings.document, "max_parse_bytes", limit):
+            await service.process_document(queued.id)
+        row = await _stored(sessions, queued.id)
+
+    stored = ("ready", markdown, None)
+    refused = ("failed", None, "document.parse.too_large")
+    fits = not limit or size <= limit
+    assert (row.status, row.content_md, row.error_code) == (stored if fits else refused), limit
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -1808,6 +1935,13 @@ _ROW_WRITES: dict[str, tuple[str, Callable[..., Awaitable[Any]], tuple[str, ...]
         lambda repository, row: repository.update_if_claimed(row, claimed_at=row.updated_at),
         ("documents.status = ?", "documents.updated_at = ?", "documents.deleted_at IS NULL"),
     ),
+    "update_if_unchanged": (
+        "ready",
+        lambda repository, row: repository.update_if_unchanged(
+            row, seen_status=row.status, seen_updated_at=row.updated_at
+        ),
+        ("documents.status = ?", "documents.updated_at = ?", "documents.deleted_at IS NULL"),
+    ),
     "update": (
         "ready",
         lambda repository, row: repository.update(row),
@@ -1841,6 +1975,39 @@ async def test_every_change_to_an_existing_row_is_one_guarded_update(sqlite_engi
             assert all(guard in where for guard in guards), (operation, where)
 
 
+# invariant [TESTED; exhaustive over the three things the guard looks at, each changed alone, and
+# the row left as it was read]: update_if_unchanged writes exactly when the row is still what the
+# caller read; otherwise it answers False and the row stays as the other writer left it.
+async def test_update_if_unchanged_writes_only_over_the_row_that_was_read(sqlite_engine) -> None:
+    read_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    written_since: dict[str, dict[str, Any]] = {
+        "nothing": {},
+        "status": {"status": "parsing"},
+        "updated_at": {"updated_at": read_at + timedelta(microseconds=1)},
+        "deleted_at": {"deleted_at": read_at},
+    }
+    async with sqlite_engine(_documents_metadata()) as engine:
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        for changed, values in written_since.items():
+            seeded = await _seed_document(sessions, created_at=read_at, updated_at=read_at)
+            read = await _stored(sessions, seeded.id)
+            async with sessions() as session:
+                if values:
+                    this_row = sa.update(DocumentModel).where(DocumentModel.id == read.id)
+                    await session.execute(this_row.values(**values))
+                    await session.commit()
+            current = await _stored(sessions, read.id)
+            wanted = dataclasses.replace(read, status="ready", content_md="# new", parser="p")
+            async with sessions() as session:
+                written = await SQLAlchemyDocumentRepository(session).update_if_unchanged(
+                    wanted, seen_status=read.status, seen_updated_at=read.updated_at
+                )
+                await session.commit()
+
+            assert written == (changed == "nothing"), changed
+            assert await _stored(sessions, read.id) == (wanted if written else current), changed
+
+
 def _half_emoji_from_textin() -> tuple[Any, bytes, str]:
     # Valid JSON from the provider: the markdown ends in half of a surrogate pair.
     body = b'{"code": 200, "result": {"markdown": "half an emoji: \\ud83d"}}'
@@ -1855,17 +2022,11 @@ def _half_emoji_from_markitdown() -> tuple[Any, bytes, str]:
     return markitdown_provider.MarkitdownParser(timeout=30), upload, "notes.ipynb"
 
 
-# invariant [COUNTEREXAMPLE; unverified on PostgreSQL: the witness is the SQLite driver refusing
-# an unpaired surrogate; neither that nor a NUL byte in the text was run there]: a worker that
-# won the claim always leaves the document ready or failed ("errors are persisted to the
-# document record, never raised").
-@pytest.mark.xfail(
-    strict=True,
-    raises=_Violated,
-    reason="counterexample: a parser result the database driver cannot store (an unpaired "
-    "surrogate, observed on SQLite) makes the final write raise: process_document throws and the "
-    "document stays in parsing until the stale threshold, then fails the same way on reparse",
-)
+# invariant [TESTED; the two real sources of half an emoji found so far; on SQLite, not run
+# against PostgreSQL here]: a worker that won the claim always leaves the document ready or
+# failed ("errors are persisted to the document record, never raised"). Text the database cannot
+# hold does not cost the user the document: the half emoji is stored as U+FFFD, the rest as
+# parsed.
 @pytest.mark.parametrize(
     "source",
     [
@@ -1875,11 +2036,10 @@ def _half_emoji_from_markitdown() -> tuple[Any, bytes, str]:
         ),
     ],
 )
-async def test_counterexample_unstorable_parser_output_strands_the_document(
+async def test_parser_output_the_database_cannot_hold_is_cleaned_and_stored(
     sqlite_engine, source: Callable[[], tuple[Any, bytes, str]]
 ) -> None:
     parser, upload, filename = source()
-    escaped: Exception | None = None
     async with sqlite_engine(_documents_metadata()) as engine:
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         asset = await _seed_asset(sessions, original_filename=filename, size=len(upload))
@@ -1888,24 +2048,141 @@ async def test_counterexample_unstorable_parser_output_strands_the_document(
             CreateDocumentDTO(file_asset_id=asset.id), owner_id=OWNER
         )
         try:
-            await _process_on_own_slots(service, created.id)
-        except Exception as exc:  # noqa: BLE001 - the escape is the finding
-            escaped = exc
-        if isinstance(parser, TextInParser):
-            await parser.aclose()
-        final = (await _stored(sessions, created.id)).status
+            await _process_on_own_slots(service, created.id)  # raises nothing
+        finally:
+            if isinstance(parser, TextInParser):
+                await parser.aclose()
+        row = await _stored(sessions, created.id)
 
-    _holds(escaped is None and final in {"ready", "failed"}, (escaped, final))
+    assert row.status == "ready", row
+    assert "half an emoji" in row.content_md and "�" in row.content_md
+    assert "\ud83d" not in row.content_md
 
 
-# invariant [COUNTEREXAMPLE]: reset_for_reparse clears every artifact of the previous round.
-@pytest.mark.xfail(
-    strict=True,
-    raises=_Violated,
-    reason="counterexample: reset_for_reparse clears the body and the error but keeps the "
-    "previous round's metadata (and parser), which a pending or failed document then reports",
+# the two halves of U+1F600 are in the alphabet on their own: alone each is a half emoji, side by
+# side in this order they spell the character
+_DIRTY_TEXT = st.text(alphabet=list("aé中 \x00😀�") + ["\ud83d", "\ude00"], max_size=8)
+
+
+def _plain_characters(text: str) -> list[str]:
+    """The characters cleaning has no reason to touch, in order: all below the surrogates but NUL
+    (above them sit U+FFFD, which cleaning writes, and the characters two halves can spell)."""
+    return [c for c in text if "\x00" < c < "\ud800"]
+
+
+# invariant [TESTED]: storable_text returns text a text column can hold (no NUL, encodable as
+# UTF-8) and loses nothing else: text that already was storable comes back unchanged, every
+# ordinary character survives in place, and two surrogate halves that sit next to each other in
+# the right order are read as the character they spell, not thrown away.
+@settings(max_examples=200)
+@given(text=_DIRTY_TEXT)
+def test_storable_text_removes_only_what_a_text_column_cannot_hold(text: str) -> None:
+    cleaned = storable_text(text)
+
+    assert "\x00" not in cleaned and cleaned.encode("utf-8").decode("utf-8") == cleaned
+    assert _plain_characters(cleaned) == _plain_characters(text)
+    # a pair of halves comes back as the character, so nothing but the pairs adds one
+    spelled = text.count("\ud83d\ude00")
+    assert cleaned.count("\U0001f600") == text.count("\U0001f600") + spelled
+    assert storable_text(cleaned) == cleaned
+    if "\x00" not in text and not re.search("[\ud800-\udfff]", text):
+        assert cleaned == text
+    assert storable_text("😀") == "😀" and storable_text("a\ud83d") == "a�"
+
+
+class _StoredRequest(RequestDTO):
+    """A request body with one stored JSON field: what RequestDTO lets through is storable."""
+
+    metadata: Any
+
+
+_DIRTY_LEAVES = st.sampled_from([None, True, 3, 1.5, float("nan"), float("inf")]) | _DIRTY_TEXT
+
+
+# invariant [TESTED]: what storable_json returns passes every rule a stored request body must
+# pass (RequestDTO: valid Unicode in keys and values, finite numbers, at most MAX_JSON_DEPTH
+# levels), for parser metadata of any shape, and is real JSON. The same rules on both paths: a
+# request is refused, a parser result is cleaned.
+@settings(max_examples=100)
+@given(
+    content=st.recursive(
+        _DIRTY_LEAVES,
+        lambda inner: st.lists(inner, max_size=3) | st.dictionaries(_DIRTY_TEXT, inner, max_size=3),
+        max_leaves=8,
+    ),
+    wrappers=st.integers(0, MAX_JSON_DEPTH + 2),
 )
-async def test_counterexample_reparse_keeps_the_previous_rounds_metadata(sqlite_engine) -> None:
+def test_storable_json_returns_what_a_stored_request_body_may_carry(
+    content: Any, wrappers: int
+) -> None:
+    metadata: Any = {"content": content}
+    for _ in range(wrappers):
+        metadata = {"deeper": [metadata]} if wrappers % 2 else [metadata]
+
+    cleaned = storable_json(metadata)
+
+    assert _StoredRequest(metadata=cleaned).metadata == cleaned
+    json.dumps(cleaned, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    try:
+        _StoredRequest(metadata=metadata)
+    except ValueError:
+        return  # a request would have been refused: there was something to clean
+    assert cleaned == metadata  # nothing to clean, so nothing changed
+
+
+# invariant [TESTED]: whatever text a parser returns as Markdown and inside its metadata (NUL
+# bytes, half emojis, NaN), the worker raises nothing and the document ends ready with the
+# cleaned text, or failed as empty when cleaning left no text at all; a ready document can be
+# sent in a response.
+@settings(max_examples=60, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    markdown=_DIRTY_TEXT,
+    note=_DIRTY_TEXT,
+    number=st.sampled_from([1.5, float("nan"), float("-inf")]),
+)
+async def test_whatever_text_a_parser_returns_the_document_ends_ready_or_failed(
+    sqlite_engine, markdown: str, note: str, number: float
+) -> None:
+    parser = _ScriptedParser()
+    parser.outcome = ParsedDocument(markdown=markdown, metadata={"note": note, note: [number]})
+    async with sqlite_engine(_documents_metadata()) as engine:
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        asset = await _seed_asset(sessions)
+        queued = await _seed_document(sessions, file_asset_id=asset.id)
+        await _service(sessions, parser=parser).process_document(queued.id)
+        row = await _stored(sessions, queued.id)
+
+    _check_shape(row)
+    if storable_text(markdown).strip():
+        assert (row.status, row.content_md) == ("ready", storable_text(markdown))
+        assert row.metadata == storable_json(parser.outcome.metadata)
+        DocumentDTO.model_validate(row).model_dump_json()
+    else:
+        assert (row.status, row.error_code) == ("failed", "document.parse.empty_content")
+
+
+# invariant [TESTED; one result that no cleaning makes storable: metadata that is not JSON]: when
+# the final write itself fails, the worker records a failure on the document instead of raising
+# and leaving the claim behind until the stale threshold.
+async def test_a_result_that_cannot_be_written_fails_the_document(sqlite_engine) -> None:
+    parser = _ScriptedParser()
+    parser.outcome = ParsedDocument(markdown="# parsed", metadata={"raw": b"not JSON"})
+    async with sqlite_engine(_documents_metadata()) as engine:
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        asset = await _seed_asset(sessions)
+        queued = await _seed_document(sessions, file_asset_id=asset.id)
+        await _service(sessions, parser=parser).process_document(queued.id)
+        row = await _stored(sessions, queued.id)
+
+    _check_shape(row)
+    assert (row.status, row.error_code) == ("failed", "document.parse.internal_error")
+    assert (row.error_message, row.metadata) == ("internal error, see server logs", {})
+
+
+# invariant [TESTED; one document, one round]: reset_for_reparse clears every artifact of the
+# previous round: a document waiting for its next parse reports no parser and no metadata of
+# the last one, and the next result does not inherit the old keys.
+async def test_reparse_clears_the_previous_rounds_parser_and_metadata(sqlite_engine) -> None:
     async with sqlite_engine(_documents_metadata()) as engine:
         world = _Sequential(async_sessionmaker(engine, expire_on_commit=False))
         asset = await _seed_asset(world.sessions)
@@ -1913,7 +2190,15 @@ async def test_counterexample_reparse_keeps_the_previous_rounds_metadata(sqlite_
             CreateDocumentDTO(file_asset_id=asset.id), owner_id=OWNER
         )
         await world.apply("process_document:parsed", created.id)
+        parsed = await _stored(world.sessions, created.id)
         reset = await world.service.reset_for_reparse(created.id, owner_id=OWNER)
+        waiting = await _stored(world.sessions, created.id)
+        world.parser.outcome = ParsedDocument(markdown="# second round", metadata={"pages": 2})
+        await world.service.process_document(created.id)
+        again = await _stored(world.sessions, created.id)
 
+    assert (parsed.parser, parsed.metadata) == ("scripted", {"chars": 8})  # there was something
     assert reset.status == "pending"
-    _holds(reset.metadata == {}, reset.metadata)
+    assert reset.metadata == {}
+    assert (reset.parser, waiting.parser, waiting.metadata) == (None, None, {})
+    assert (again.status, again.metadata) == ("ready", {"pages": 2})

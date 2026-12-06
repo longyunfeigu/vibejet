@@ -151,6 +151,10 @@ app = FastAPI(
 )
 
 # 添加中间件：Starlette 中后添加的在外层、先执行，所以下面按「由内到外」的顺序添加。
+# 全局异常处理器（最先注册 = 最里层：它发出的 500 要穿过下面所有中间件，
+# 才带得上 X-Request-ID 和 CORS 头）
+register_exception_handlers(app)
+
 # 语言中间件（解析 locale）
 app.add_middleware(LocaleMiddleware)
 
@@ -172,9 +176,6 @@ app.add_middleware(
 # Prometheus metrics middleware (optional, outermost)
 if settings.metrics.enabled:
     app.add_middleware(PrometheusMiddleware)
-
-# 注册全局异常处理器
-register_exception_handlers(app)
 
 # 注册自定义 Swagger UI（/docs）
 register_docs(app)

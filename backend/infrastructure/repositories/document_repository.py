@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -83,32 +83,57 @@ class SQLAlchemyDocumentRepository(SoftDeleteFilterMixin, DocumentRepository):
         await self.session.refresh(model)
         return self._to_entity(model)
 
+    @staticmethod
+    def _row_values(document: Document) -> dict[str, Any]:
+        """整行回写的列值（不含主键与 created_at）。"""
+        return {
+            "owner_id": document.owner_id,
+            "file_asset_id": document.file_asset_id,
+            "title": document.title,
+            "source_filename": document.source_filename,
+            "content_type": document.content_type,
+            "parser": document.parser,
+            "status": document.status,
+            "content_md": document.content_md,
+            "error_code": document.error_code,
+            "error_message": document.error_message,
+            "extra_metadata": document.metadata or {},
+            "updated_at": document.updated_at,
+            "deleted_at": document.deleted_at,
+        }
+
     async def update(self, document: Document) -> Document:
         # 注意：list() 返回的实体不携带正文（content_md=None），不得用于 update 回写
         await execute_targeted_update(
             self.session,
             DocumentModel,
             document.id,
-            {
-                "owner_id": document.owner_id,
-                "file_asset_id": document.file_asset_id,
-                "title": document.title,
-                "source_filename": document.source_filename,
-                "content_type": document.content_type,
-                "parser": document.parser,
-                "status": document.status,
-                "content_md": document.content_md,
-                "error_code": document.error_code,
-                "error_message": document.error_message,
-                "extra_metadata": document.metadata or {},
-                "updated_at": document.updated_at,
-                "deleted_at": document.deleted_at,
-            },
+            self._row_values(document),
             not_found=lambda: DocumentNotFoundException(document.id),
-            # 读-改-写期间被并发软删的行不得被这次整行回写复活（reparse 撞上 DELETE）
+            # 读-改-写期间被并发软删的行不得被这次整行回写复活
             extra_where=(DocumentModel.deleted_at.is_(None),),
         )
         return document
+
+    async def update_if_unchanged(
+        self, document: Document, *, seen_status: str, seen_updated_at
+    ) -> bool:
+        """条件回写：一条 UPDATE，行还是读出时的样子才写，由数据库在并发写入者之间二选一。
+
+        两个条件都要：updated_at 是每次写入都会变的版本号，status 兜住同一时钟刻度内的两次写入。
+        """
+        result = await self.session.execute(
+            update(DocumentModel)
+            .where(
+                DocumentModel.id == document.id,
+                DocumentModel.status == seen_status,
+                DocumentModel.updated_at == seen_updated_at,
+                DocumentModel.deleted_at.is_(None),
+            )
+            .values(**self._row_values(document))
+            .execution_options(synchronize_session=False)
+        )
+        return (result.rowcount or 0) == 1
 
     async def try_mark_parsing(self, document_id: int) -> Optional[Document]:
         """原子 check-and-set：仅 pending 可认领（条件 UPDATE，规避 check-then-act 竞态）。

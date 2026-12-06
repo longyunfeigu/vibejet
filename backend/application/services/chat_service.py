@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Protocol
 
-from application.dto import ChatRequestDTO, MessageDTO_Agent, RunDTO
+from application.dto import RUN_CANCELLED_BY_CLIENT, ChatRequestDTO, MessageDTO_Agent, RunDTO
 from application.ports.llm import LLMMessage, LLMPort, LLMResponse
 from application.utils.time import utcnow
 from core.logging_config import get_logger
@@ -23,6 +23,10 @@ from domain.conversation.exceptions import ConversationNotFoundException, LLMPro
 from domain.conversation.repository import ConversationRepository, MessageRepository, RunRepository
 
 logger = get_logger(__name__)
+
+# 客户端断连后还在落库的 task。事件循环只弱引用 task（asyncio.create_task 文档的 Important），
+# 请求那一侧的引用随生成器关闭而消失，这里拿住它直到做完
+_detached_saves: set[asyncio.Future[list[str]]] = set()
 
 
 class ChatUnitOfWork(Protocol):
@@ -66,13 +70,21 @@ class ChatApplicationService:
     # ------------------------------------------------------------------
     # Shared phases
     # ------------------------------------------------------------------
-    async def _load_history(self, uow: ChatUnitOfWork, conversation_id: int) -> list[LLMMessage]:
-        """Load conversation messages as LLMMessage list (newest N, ordered chronologically)."""
+    async def _load_history(
+        self, uow: ChatUnitOfWork, conversation_id: int, *, new_message: Message
+    ) -> list[LLMMessage]:
+        """Context for the LLM: the newest N messages in the order they were written,
+        ending with ``new_message`` (the user message this turn has just stored)."""
         # 长对话上下文窗口：拿最近 N 条而不是最早 N 条
         messages = await uow.message_repository.list_recent_by_conversation(
             conversation_id, limit=200
         )
-        return [LLMMessage(role=m.role, content=m.content) for m in messages]
+        # 顺序按落库顺序（自增 id），不按应用时钟写的 created_at：时钟回拨（NTP 校正、多节点
+        # 时钟不一致）后，新消息的时间戳会比旧消息还早，按时间排它就不在最后。
+        # 窗口本身仍按时间戳取（走 ix_messages_conversation_created），所以回拨得够远时
+        # 这条新消息会排不进最近 N 条——它是这一轮要回答的问题，必须在，且在最后
+        earlier = sorted((m for m in messages if m.id != new_message.id), key=lambda m: m.id or 0)
+        return [LLMMessage(role=m.role, content=m.content) for m in (*earlier, new_message)]
 
     async def _start_run(
         self, conversation_id: int, dto: ChatRequestDTO, *, owner_id: int
@@ -111,7 +123,7 @@ class ChatApplicationService:
             )
             run = await uow.run_repository.create(run)
 
-            history = await self._load_history(uow, conversation_id)
+            history = await self._load_history(uow, conversation_id, new_message=user_msg)
 
         llm_messages: list[LLMMessage] = []
         if conv.system_prompt:
@@ -309,7 +321,7 @@ class ChatApplicationService:
             logger.warning("llm_stream_cancelled", run_id=started.run_id)
             await self._fail_run_safely(
                 started.run_id,
-                "stream cancelled by client",
+                RUN_CANCELLED_BY_CLIENT,
                 log_event="llm_stream_cancel_cleanup_failed",
                 shielded=True,
             )
@@ -327,14 +339,27 @@ class ChatApplicationService:
             return
 
         # Phase 3: persist assistant message and complete run（含失败兜底）
-        for event in await self._finalize_stream_events(
-            started,
-            conversation_id,
-            full_content="".join(content_parts),
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=total_tokens,
-        ):
+        # shield：客户端在落库期间断连时，CancelledError 只打断这里的等待，落库在自己的
+        # task 里照常做完——回复已经完整生成，不能丢；落库真失败了，里面的兜底把 run 标成
+        # failed。不 shield 的话落库被回滚、又没人收尾，run 永远停在 running。
+        saving = asyncio.ensure_future(
+            self._finalize_stream_events(
+                started,
+                conversation_id,
+                full_content="".join(content_parts),
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+            )
+        )
+        _detached_saves.add(saving)
+        saving.add_done_callback(_detached_saves.discard)
+        try:
+            events = await asyncio.shield(saving)
+        except asyncio.CancelledError:
+            logger.warning("llm_stream_cancelled_while_saving", run_id=started.run_id)
+            raise
+        for event in events:
             yield event
 
     async def send_message_sync(

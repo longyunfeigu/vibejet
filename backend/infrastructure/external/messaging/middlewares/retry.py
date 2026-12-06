@@ -29,13 +29,10 @@ class RetryPolicy:
 
     def next_for_retry(self, current_topic: str) -> RetryDecision:
         main, idx = self.analyze_topic(current_topic)
-        if idx is None:
-            layer = self.cfg.layers[0]
-            return RetryDecision(
-                next_topic=f"{main}.{layer.suffix}", delay_ms=layer.delay_ms, is_dlq=False
-            )
-        if idx < len(self.cfg.layers) - 1:
-            layer = self.cfg.layers[idx + 1]
+        # the main topic goes to the first layer; without any layer that is the DLQ at once
+        next_idx = 0 if idx is None else idx + 1
+        if next_idx < len(self.cfg.layers):
+            layer = self.cfg.layers[next_idx]
             return RetryDecision(
                 next_topic=f"{main}.{layer.suffix}", delay_ms=layer.delay_ms, is_dlq=False
             )

@@ -1,19 +1,14 @@
-"""Implicit invariants of the chat / LLM / persistence core: proved, tested, or broken.
+"""Implicit invariants of the chat / LLM / persistence core: proved or tested.
 
 Every test carries ``# invariant [STATUS]: ...``; the statuses are the ones ``tests/README.md``
 defines. Qualifiers follow a semicolon inside the bracket:
 
 - ``[TESTED; exhaustive over <bound>]``: every case inside a bound that was chosen or listed by
   hand is run. Complete inside the bound, evidence beyond it; not a proof.
-- ``[COUNTEREXAMPLE; ...]``: the invariant is false today. The test asserts it and is
-  ``xfail(strict=True)``, so it turns red the day the code is fixed. ``latent`` marks one that
-  no request can trigger today. Every test here runs on SQLite;
-  ``reproduced by hand on PostgreSQL 15 through the real app`` marks a counterexample whose
-  requests were also replayed over HTTP against the running application on PostgreSQL
-  (2026-12-05, outside this suite), followed by what differed there.
 
-No test here is PROVED-MODEL: the fault-injection tests place one failure or one cancellation
-at every checkpoint of a single request, which explores no interleaving of concurrent requests.
+Every test here runs on SQLite. No test here is PROVED-MODEL: the fault-injection tests place
+one failure or one cancellation at every checkpoint of a single request, which explores no
+interleaving of concurrent requests.
 """
 
 from __future__ import annotations
@@ -33,11 +28,12 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
+import anyio
 import httpx
 import openai
 import pytest
 from fastapi.routing import APIRoute
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -49,8 +45,11 @@ from api.routes.chat import router as chat_router
 from api.routes.conversations import router as conversations_router
 from application.dto import (
     MAX_JSON_DEPTH,
+    RUN_CANCELLED_BY_CLIENT,
+    RUN_FAILED_MESSAGE,
     ChatRequestDTO,
     CreateConversationDTO,
+    RunDTO,
     UpdateConversationDTO,
 )
 from application.ports.llm import (
@@ -323,8 +322,13 @@ async def _post_chat(app: Any, conversation_id: int, hung_up: asyncio.Event) -> 
 _TWO_DELTAS = [LLMChunk(content="a"), LLMChunk(content="b")]
 
 
-async def _hang_up_at_each(world: ChatWorld, checkpoints: Any, labels: list[str]) -> dict:
-    """One streamed POST /chat per checkpoint, the client hanging up there -> what was stored."""
+async def _hang_up_at_each(
+    world: ChatWorld, checkpoints: Any, labels: list[str], *, then: dict | None = None
+) -> dict:
+    """One streamed POST /chat per checkpoint, the client hanging up there -> what was stored.
+
+    ``then`` arms further checkpoints of the same request (a fault after the hang-up).
+    """
     app = build_app(world, ScriptedLLM(world, _TWO_DELTAS))
     llm_awaits = [at for at, label in enumerate(labels) if label.startswith("llm.")]
     stored = {}
@@ -336,7 +340,7 @@ async def _hang_up_at_each(world: ChatWorld, checkpoints: Any, labels: list[str]
             await _network_wait()
 
         conversation_id = await world.new_conversation()
-        world.arm({**dict.fromkeys(llm_awaits, _network_wait), at: hang_up})
+        world.arm({**dict.fromkeys(llm_awaits, _network_wait), **(then or {}), at: hang_up})
         await _post_chat(app, conversation_id, hung_up)
         await settle()
         (run,) = await world.runs(conversation_id)
@@ -365,29 +369,58 @@ async def test_http_client_hanging_up_before_the_save_always_fails_the_run(tmp_p
         assert stored == dict.fromkeys(stored, gone)
 
 
-# invariant [COUNTEREXAMPLE]: a client that goes away never leaves a run in 'running'. False
-# while the reply is being saved: that phase only catches Exception, so the CancelledError
-# Starlette raises in the request on disconnect rolls the save back and nobody fails the run.
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: client disconnecting while the reply is saved strands the run 'running'",
-)
+# invariant [TESTED; exhaustive over one hang-up at each harness checkpoint of the save, one
+# 2-delta reply]: a client that goes away never leaves a run in 'running', and a reply that
+# was generated in full is not lost with it: a hang-up while the reply is being saved leaves
+# the run 'completed' and the reply stored. Mechanism: the save runs in a task of its own
+# behind asyncio.shield, so the CancelledError Starlette raises in the request on disconnect
+# ends the request and not the save. (Without the shield the save was rolled back and, that
+# phase catching only Exception, nobody failed the run.)
 async def test_http_client_hanging_up_during_the_save_does_not_strand_the_run(tmp_path) -> None:
     async with _database_on_disk(tmp_path) as engine:
         world = ChatWorld(engine)
         labels, _ = await undisturbed(world, "stream", _TWO_DELTAS)
+        the_save = after_generation(labels)
 
-        stored = await _hang_up_at_each(world, after_generation(labels), labels)
+        stored = await _hang_up_at_each(world, the_save, labels)
 
         assert [label for label, (status, _, _) in stored.items() if status == "running"] == []
+        assert len(stored) == len(the_save) >= 6
+        assert stored == dict.fromkeys(stored, ("completed", None, ["user", "assistant"]))
+
+
+# invariant [TESTED; exhaustive over a hang-up at the first checkpoint of the save followed by
+# one fault at each later one]: when the save fails after the client has gone, the run still
+# ends terminal, by the same fallback as with the client present: 'failed' with no reply
+# stored, or 'completed' with the reply when the fault came after the commit went through.
+async def test_a_save_that_fails_after_the_client_left_still_ends_the_run(tmp_path) -> None:
+    async with _database_on_disk(tmp_path) as engine:
+        world = ChatWorld(engine)
+        labels, _ = await undisturbed(world, "stream", _TWO_DELTAS)
+        hang_up_at, *later = after_generation(labels)
+
+        outcomes = {}
+        for fault_at in later:
+            ((status, error, roles),) = (
+                await _hang_up_at_each(world, [hang_up_at], labels, then={fault_at: "fault"})
+            ).values()
+            outcomes[labels[fault_at]] = (status, error is None, roles)
+
+        assert len(outcomes) == len(later) >= 5
+        saved = ("completed", True, ["user", "assistant"])
+        lost = ("failed", False, ["user"])
+        assert outcomes == {
+            label: saved if label.endswith(".committed") else lost for label in outcomes
+        }
 
 
 # invariant [TESTED; exhaustive over one hang-up at each harness checkpoint of one 2-delta
 # reply]: whenever a streaming client hangs up, every database connection its request took
-# goes back to the pool, although Starlette cancels each later await of the cleanup again.
-# Mechanism: the rollback SQLAlchemyUnitOfWork.__aexit__ issues while a transaction is still
-# open (cd59d3d); without it, a hang-up during the commit of the reply strands a connection.
+# goes back to the pool, although Starlette cancels each later await of the request again.
+# Mechanism: the two writes that can still be under way when the client leaves, the run
+# cleanup and the save of the reply, run behind asyncio.shield, so the cancellation does not
+# land inside their Unit of Work. What a Unit of Work does when it is cancelled all the same
+# is the next test.
 async def test_http_client_hanging_up_never_strands_a_database_connection(tmp_path) -> None:
     async with _database_on_disk(tmp_path) as engine:
         world = ChatWorld(engine)
@@ -404,6 +437,61 @@ async def test_http_client_hanging_up_never_strands_a_database_connection(tmp_pa
             stranded[f"{at} {label}"] = len(taken) - len(given_back)
 
         assert len(stranded) >= 17 and stranded == dict.fromkeys(stranded, 0)
+
+
+async def _write_one_message(world: ChatWorld, conversation_id: int) -> None:
+    message = Message(
+        id=None, conversation_id=conversation_id, role="user", content="x", created_at=EPOCH
+    )
+    async with world.probed_uow() as uow:
+        await uow.message_repository.create(message)
+
+
+# invariant [TESTED; exhaustive over one cancellation at each harness checkpoint of a Unit of
+# Work block that writes one row]: a block cancelled the way Starlette cancels a streaming
+# request whose client hung up (an anyio cancel scope: every later await of the task is
+# cancelled again) gives its database connection back to the pool. Mechanism: the rollback
+# SQLAlchemyUnitOfWork.__aexit__ issues while a transaction is still open (cd59d3d); without
+# it, a cancellation at the commit strands the connection. A hang-up no longer reaches this
+# path through the chat request (see the test above), so the guard is pinned on the Unit of
+# Work itself.
+async def test_a_unit_of_work_cancelled_by_a_cancel_scope_gives_its_connection_back(
+    tmp_path,
+) -> None:
+    async with _database_on_disk(tmp_path) as engine:
+        world = ChatWorld(engine)
+        conversation_id = await world.new_conversation()
+        probe = world.arm()
+        await _write_one_message(world, conversation_id)
+        labels = probe.labels
+        taken: list[Any] = []
+        given_back: list[Any] = []
+        event.listen(engine.sync_engine, "checkout", lambda *call: taken.append(call[0]))
+        event.listen(engine.sync_engine, "checkin", lambda *call: given_back.append(call[0]))
+
+        connections = {}
+        for at, label in enumerate(labels):
+            del taken[:], given_back[:]
+            with anyio.CancelScope() as scope:
+
+                async def cancel(scope: anyio.CancelScope = scope) -> None:
+                    scope.cancel()
+                    await _network_wait()
+
+                world.arm({at: cancel})
+                await _write_one_message(world, conversation_id)
+            await settle()
+            assert scope.cancelled_caught, label
+            connections[label] = (len(taken), len(given_back))
+
+        assert list(connections) == [
+            "uow1.enter",
+            "uow1.message.create",
+            "uow1.commit",
+            "uow1.committed",
+        ]
+        assert connections["uow1.commit"] == (1, 1)
+        assert all(took == gave_back for took, gave_back in connections.values()), connections
 
 
 # ---------------------------------------------------------------------------
@@ -462,15 +550,10 @@ async def test_stream_follows_the_event_grammar_and_agrees_with_what_was_saved(
         assert {name: getattr(run, name) for name in tokens} == tokens
 
 
-# invariant [COUNTEREXAMPLE; keeping the text on the run is deliberate (d2fe08e), serving it is
-# pinned by no test and no API doc]: the upstream provider's error text never reaches the
-# client (the stated goal of d2fe08e). False: the text is stored on the run and the run is
-# readable through GET /conversations/{id}/runs (RunDTO.error_message).
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: upstream LLM error text is returned by GET /conversations/{id}/runs",
-)
+# invariant [TESTED; one upstream failure per mode, read back through three endpoints]: the
+# upstream provider's error text never reaches the client (the stated goal of d2fe08e). The
+# text stays on the stored run, which is deliberate (d2fe08e: "in the log and on the failed
+# run"); GET /conversations/{id}/runs serves a fixed sentence in its place.
 @pytest.mark.parametrize("stream", [False, True])
 async def test_upstream_error_text_is_not_readable_through_any_endpoint(
     sqlite_engine, stream
@@ -486,8 +569,39 @@ async def test_upstream_error_text_is_not_readable_through_any_endpoint(
             readable = [
                 (await client.get(base + suffix)).text for suffix in ("", "/runs", "/messages")
             ]
+            served = (await client.get(base + "/runs")).json()["data"]
+        (stored,) = await world.runs(conversation_id)
 
         assert not [body for body in readable if detail in body]
+        assert [(run["status"], run["error_message"]) for run in served] == [
+            ("failed", RUN_FAILED_MESSAGE)
+        ]
+        assert stored.error_message == str(upstream)
+
+
+# invariant [TESTED]: whatever text a run holds, the API serves it only when it is the fixed
+# sentence the application itself writes for a client that went away (that the chat service
+# stores exactly that sentence is pinned by
+# test_client_disconnect_during_generation_always_fails_the_run); any other text (an upstream
+# error, the exception of a failed save) is replaced by RUN_FAILED_MESSAGE, a run without an
+# error stays without one, and what was served maps to itself when it passes through the DTO
+# again (FastAPI validates a response once more on the way out).
+@given(
+    stored=st.one_of(
+        st.none(),
+        st.sampled_from([RUN_CANCELLED_BY_CLIENT, RUN_FAILED_MESSAGE, "", "finalize failed: x"]),
+        st.text(max_size=40),
+    )
+)
+def test_a_run_serves_only_error_text_the_application_wrote_itself(stored) -> None:
+    status = "running" if stored is None else "failed"
+    run = Run(id=1, conversation_id=1, status=status, error_message=stored, created_at=EPOCH)
+
+    served = RunDTO.model_validate(run)
+
+    own = stored is None or stored == RUN_CANCELLED_BY_CLIENT
+    assert served.error_message == (stored if own else RUN_FAILED_MESSAGE)
+    assert RunDTO.model_validate(served.model_dump()) == served
 
 
 WINDOW = 200  # ChatApplicationService._load_history
@@ -570,30 +684,80 @@ async def test_a_turn_is_stamped_and_read_back_after_locking_the_conversation_ro
         assert user.created_at in [readings[at] for at in readings if locked < at < inserted]
 
 
-# invariant [COUNTEREXAMPLE; latent, no request can cause it: the server's wall clock has to
-# step back between two turns]: the LLM context ends with the message just sent. False after
-# an NTP correction, or with two app nodes whose clocks differ by more than the gap between
-# turns: order is by the application clock's created_at, so the new message sorts before
-# older ones.
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: wall clock stepping back reorders the context sent to the LLM",
-)
+# invariant [TESTED; one step chosen by hand: the wall clock goes back an hour after the first
+# of three turns]: the LLM context is the conversation in the order its messages were written,
+# ending with the message just sent, whatever the wall clock did (an NTP correction, or two app
+# nodes whose clocks differ by more than the gap between turns). Mechanism: the context is
+# ordered by the autoincrement id, not by the created_at the application clock stamps. The
+# third turn is what tells the two orders apart for the earlier messages: by timestamp the
+# first turn would follow the second.
 async def test_llm_context_ends_with_the_new_message_even_if_the_clock_steps_back(
     sqlite_engine, monkeypatch
 ) -> None:
-    clock = iter([EPOCH + timedelta(hours=1)] * 3 + [EPOCH] * 3)
+    turns = {
+        "first": EPOCH + timedelta(hours=1),
+        "second": EPOCH,
+        "third": EPOCH + timedelta(minutes=1),
+    }
+    clock = iter([at for at in turns.values() for _ in range(3)])
     monkeypatch.setattr(chat_service_module, "utcnow", lambda: next(clock))
     async with sqlite_engine() as engine:
         world = ChatWorld(engine)
         conversation_id = await world.new_conversation()
-        for question in ("first", "second"):
-            llm = ScriptedLLM(world, [LLMChunk(content="answer")])
+        contexts = []
+        for question in turns:
+            llm = ScriptedLLM(world, [LLMChunk(content=f"answer to {question}")])
             dto = ChatRequestDTO(message=question, stream=False)
             await world.chat(llm).send_message_sync(conversation_id, dto, owner_id=OWNER)
+            contexts.append([(m.role, m.content) for m in llm.calls[0]])
 
-        assert llm.calls[0][-1] == LLMMessage(role="user", content="second")
+        assert contexts[1][-1] == ("user", "second")
+        written = [
+            ("user", "first"),
+            ("assistant", "answer to first"),
+            ("user", "second"),
+            ("assistant", "answer to second"),
+            ("user", "third"),
+        ]
+        assert contexts == [written[:1], written[:3], written[:5]]
+
+
+# invariant [TESTED; one case chosen by hand]: the message just sent is in the LLM context,
+# and last, even when the clock went back so far that a full window of older messages carries
+# later timestamps. The window is still fetched by timestamp (the index it uses is on
+# created_at), so without the guarantee the new message would not be among the newest WINDOW
+# rows and the model would be asked to answer the previous message.
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_llm_context_keeps_the_new_message_when_a_full_window_is_stamped_after_it(
+    sqlite_engine, monkeypatch, streaming
+) -> None:
+    monkeypatch.setattr(chat_service_module, "utcnow", lambda: EPOCH)
+    async with sqlite_engine() as engine:
+        world = ChatWorld(engine)
+        conversation_id = await world.new_conversation()
+        backlog = [("user" if n % 2 == 0 else "assistant", f"old {n}") for n in range(WINDOW)]
+        async with world.uow() as uow:
+            assert uow.session is not None
+            uow.session.add_all(
+                MessageModel(
+                    conversation_id=conversation_id,
+                    role=role,
+                    content=content,
+                    created_at=EPOCH + timedelta(hours=1, seconds=n),
+                )
+                for n, (role, content) in enumerate(backlog)
+            )
+
+        llm = ScriptedLLM(world, [LLMChunk(content="answer")])
+        dto = ChatRequestDTO(message="new", stream=streaming)
+        if streaming:
+            stream = await world.chat(llm).send_message_stream(conversation_id, dto, owner_id=OWNER)
+            assert [frame async for frame in stream]
+        else:
+            await world.chat(llm).send_message_sync(conversation_id, dto, owner_id=OWNER)
+
+        (context,) = llm.calls
+        assert [(m.role, m.content) for m in context] == backlog + [("user", "new")]
 
 
 # ---------------------------------------------------------------------------
@@ -1221,14 +1385,19 @@ async def _call_through_breaker(llm: CircuitBreakingLLM, mode: str, outcome: str
     return True
 
 
-# invariant [TESTED]: the breaker in front of a provider records every call exactly once and
-# with the right verdict: a rejected call is a failure and never reaches the provider; a
-# finished call is a failure only for upstream errors; a cancelled or abandoned call records
-# nothing; and the provider's stream is always closed. Checked against a counter model.
+# invariant [TESTED]: the breaker in front of a provider records every call at most once and
+# with the right verdict: a rejected call never reaches the provider, and counts as a failure
+# only while the latest real outcome was an upstream failure (once an admitted call succeeds,
+# rejections stop adding failures, see SREBreaker); a finished call is a failure only for
+# upstream errors; a cancelled or abandoned call records nothing; and the provider's stream is
+# always closed. Checked against a counter model.
 @given(calls=_CALLS)
+# a rejection right after a success: the one case where "every rejection is a failure" differs
+@example(calls=[("generate", "upstream fails")] * 2 + [("generate", "ok")] * 2)
 async def test_circuit_breaker_wrapper_accounts_for_every_call_exactly_once(calls) -> None:
     breaker = SREBreaker("llm:test", request=3, clock=lambda: 0.0, random=lambda: 0.0)
     successes = total = 0
+    failing = False  # the latest real outcome was an upstream failure
 
     for mode, outcome in calls:
         provider = _FakeProvider(error=_OUTCOME_ERRORS[outcome])
@@ -1237,9 +1406,14 @@ async def test_circuit_breaker_wrapper_accounts_for_every_call_exactly_once(call
 
         assert provider.calls == int(admitted)
         assert provider.stream_closed == (admitted and mode == "stream")
-        recorded = not admitted or outcome in {"ok", "upstream fails", "caller bug"}
-        if mode == "generate" and outcome == "consumer leaves":
-            recorded = True  # nothing to leave: a plain successful call
+        if admitted:
+            recorded = outcome in {"ok", "upstream fails", "caller bug"}
+            if mode == "generate" and outcome == "consumer leaves":
+                recorded = True  # nothing to leave: a plain successful call
+            if recorded:
+                failing = outcome == "upstream fails"
+        else:
+            recorded = failing
         total += recorded
         successes += recorded and admitted and outcome != "upstream fails"
         assert breaker._stat.summary() == (successes, total), (mode, outcome)
@@ -1377,16 +1551,11 @@ def _response_with_tool_arguments(raw: str) -> SimpleNamespace:
     return SimpleNamespace(choices=[choice], usage=None, model="m")
 
 
-# invariant [COUNTEREXAMPLE; latent, no caller in this repository passes tools to a provider]:
-# whatever argument text the model emits for a tool call, the provider returns a ToolCall
-# (unusable arguments degrade to {} as parse_tool_arguments documents). False for JSON that is
-# valid but beyond Python's limits: only JSONDecodeError is caught, so a huge integer
-# (ValueError) or deep nesting (RecursionError) escapes.
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="counterexample: tool-call arguments with a 5000-digit number / deep nesting raise",
-)
+# invariant [TESTED; four texts chosen by hand, the OpenAI non-streaming path; no caller in
+# this repository passes tools to a provider]: whatever argument text the model emits for a
+# tool call, the provider returns a ToolCall; arguments that cannot be used degrade to {} as
+# parse_tool_arguments documents. That includes JSON that is well-formed but beyond Python's
+# limits: a huge integer (a plain ValueError from json.loads) and deep nesting (RecursionError).
 @pytest.mark.parametrize(
     "arguments",
     ["9" * 5000, '{"n": ' + "9" * 5000 + "}", "[" * 100_000, '{"a":' * 5000 + "1" + "}" * 5000],
@@ -1397,8 +1566,8 @@ async def test_any_tool_argument_text_yields_a_tool_call(arguments) -> None:
 
     try:
         response = await provider.generate(USER_TURN)
-        outcome: Any = [(call.id, call.name) for call in response.tool_calls]
+        outcome: Any = [(call.id, call.name, call.arguments) for call in response.tool_calls]
     except (ValueError, RecursionError) as escaped:
         outcome = type(escaped)
 
-    assert outcome == [("call_1", "lookup")]
+    assert outcome == [("call_1", "lookup", {})]

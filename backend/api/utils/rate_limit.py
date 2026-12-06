@@ -22,9 +22,13 @@ from fastapi import Request
 from core.config import settings
 from core.exceptions import RateLimitException
 
-# (scope, client_key) -> recent request timestamps within the window
+# (scope, client_key) -> recent request timestamps within the window.
+# Kept in least-recently-seen order (a key is moved to the end each time it shows up).
 _hits: dict[tuple[str, str], deque[float]] = {}
-# Bound total tracked keys; on overflow drop fully-expired entries first
+# Hard bound on tracked keys. On overflow drop fully-expired entries first, then the keys seen
+# longest ago: a dropped live key gets a fresh budget, which is the price of bounded memory
+# (the alternative, refusing clients the table has no room for, lets a flood of addresses lock
+# everybody else out).
 _MAX_TRACKED_KEYS = 10_000
 
 
@@ -59,11 +63,15 @@ def rate_limit(
 
         now = time.monotonic()
         key = (scope, _client_key(request))
-        bucket = _hits.get(key)
+        # pop + re-insert moves the key to the end of the dict
+        bucket = _hits.pop(key, None)
         if bucket is None:
+            bucket = deque()
             if len(_hits) >= _MAX_TRACKED_KEYS:
                 _evict_expired(now, window_seconds)
-            bucket = _hits.setdefault(key, deque())
+                while _hits and len(_hits) >= _MAX_TRACKED_KEYS:
+                    del _hits[next(iter(_hits))]
+        _hits[key] = bucket
 
         # Drop hits that left the window
         while bucket and now - bucket[0] > window_seconds:

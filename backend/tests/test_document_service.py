@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Optional
 
 import pytest
@@ -40,6 +41,11 @@ class FakeDocumentRepository:
         self.items[document.id] = document
         return document
 
+    async def update_if_unchanged(self, document: Document, *, seen_status, seen_updated_at):
+        # 单线程 fake：get_by_id 交出去的就是存着的那个对象，读写之间没有别人能改它
+        await self.update(document)
+        return True
+
     async def get_by_id(self, document_id: int, *, include_deleted: bool = False):
         doc = self.items.get(document_id)
         if doc is None:
@@ -58,7 +64,13 @@ class FakeDocumentRepository:
         doc.status = "parsing"
         doc.error_code = None
         doc.error_message = None
-        doc.updated_at = utcnow()
+        # 认领时间戳就是认领凭证：同一份文档的两次认领必须不同。真实环境里两次认领之间隔着
+        # stale 阈值；这里紧挨着发生，时钟两次读数可能落在同一微秒，所以保证它严格递增
+        now = utcnow()
+        previous = self._claims.get(document_id)
+        if previous is not None and now <= previous:
+            now = previous + timedelta(microseconds=1)
+        doc.updated_at = now
         self._claims[document_id] = doc.updated_at
         return doc
 

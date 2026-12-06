@@ -8,8 +8,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from application.ports.idempotency import IdempotencyStore
+from application.ports.idempotency import IdempotencyRecord, IdempotencyStore
+from core.logging_config import get_logger
 from domain.common.exceptions import DomainValidationException
+
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,14 +51,7 @@ class IdempotencyService:
         key = _store_key(subject, key)
         record = await self._store.get(scope=scope, key=key)
         if record is not None:
-            if record.request_hash != request_hash:
-                raise DomainValidationException(
-                    "Idempotency-Key reused with different request",
-                    field="Idempotency-Key",
-                    details={"scope": scope},
-                    message_key="idempotency.key.reused",
-                )
-            return IdempotencyDecision(execute=False, payload=record.payload)
+            return self._replay(record, scope=scope, request_hash=request_hash)
 
         acquired = await self._store.try_start(
             scope=scope,
@@ -75,7 +71,34 @@ class IdempotencyService:
                 message_key="idempotency.in_progress",
             )
 
+        # 抢到锁后必须再读一次结果：上面那次读和抢锁之间，前一个请求可能刚好写完结果并放了锁，
+        # 不重读就会把同一个 key 再执行一遍。persist_result 先写结果后放锁，所以"能抢到锁"
+        # 时前一次成功执行的结果一定已经可读。
+        # 这次读遇到 store 故障照常上抛（调用方 fail-open）：锁不主动放，留给 TTL，
+        # 让这段时间内的同 key 重试得到 in_progress，而不是并发再执行一遍。
+        record = await self._store.get(scope=scope, key=key)
+        if record is not None:
+            # 结果已经读到了，放锁只是收尾：放不掉（store 恰好这时出故障）就留给 TTL。
+            # 让这个异常抛出去的话，调用方 fail-open 会把已经有结果的操作再执行一遍
+            try:
+                await self._store.release(scope=scope, key=key)
+            except Exception as exc:  # noqa: BLE001 - 收尾失败不改变已经确定的答复
+                logger.warning("idempotency_lock_release_failed", scope=scope, error=str(exc))
+            return self._replay(record, scope=scope, request_hash=request_hash)
+
         return IdempotencyDecision(execute=True)
+
+    @staticmethod
+    def _replay(record: IdempotencyRecord, *, scope: str, request_hash: str) -> IdempotencyDecision:
+        """已有结果：同请求回放；同 key 不同请求体拒绝。"""
+        if record.request_hash != request_hash:
+            raise DomainValidationException(
+                "Idempotency-Key reused with different request",
+                field="Idempotency-Key",
+                details={"scope": scope},
+                message_key="idempotency.key.reused",
+            )
+        return IdempotencyDecision(execute=False, payload=record.payload)
 
     async def persist_result(
         self,

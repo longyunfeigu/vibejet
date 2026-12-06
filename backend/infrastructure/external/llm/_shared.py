@@ -30,12 +30,15 @@ def parse_tool_arguments(raw: Optional[str]) -> dict[str, Any]:
 
     Malformed JSON (e.g. truncated by a length stop) degrades to ``{}`` with a
     warning — callers detecting truncation should check the finish_reason.
+    So does well-formed JSON the interpreter refuses to load: an integer beyond the
+    int-conversion digit limit (plain ``ValueError``) or nesting beyond the recursion
+    limit (``RecursionError``).
     """
     if not raw:
         return {}
     try:
         parsed = json.loads(raw)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # JSONDecodeError is a ValueError
         logger.warning("llm_tool_arguments_parse_failed", raw=raw[:200])
         return {}
     return parsed if isinstance(parsed, dict) else {}

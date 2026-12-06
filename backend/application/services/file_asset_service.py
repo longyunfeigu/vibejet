@@ -323,20 +323,26 @@ class FileAssetApplicationService:
             return self._to_dto(updated)
 
     async def _reject_direct_upload(self, asset: FileAsset, *, owner_id: int) -> None:
-        """不合规直传：best-effort 删存储对象，并把资产软删（不留可被再次确认的 pending）。"""
-        assert self._storage is not None
-        try:
-            await self._storage.delete(asset.key)
-        except Exception as exc:
-            logger.warning("direct_upload_reject_delete_failed", key=asset.key, error=str(exc))
+        """不合规直传：把资产软删（不留可被再次确认的 pending），再 best-effort 删存储对象。
 
+        先在库里抢到"pending → deleted"才动对象。拒收的判定用的是事务外读到的资产和对象，
+        这期间属主可能已经重传了合规对象、并被另一个确认请求激活；条件写不命中就什么都不动，
+        否则删掉的是刚回了 200 的那个文件。
+        """
+        assert self._storage is not None
         async with self._uow_factory() as uow:
             repo = uow.file_asset_repository
             current = await repo.get_by_id(asset.id) if asset.id is not None else None
             if current is None or not current.belongs_to(owner_id):
                 return
             current.mark_deleted()
-            await repo.update(current)
+            if not await repo.update_if_pending(current):
+                return
+
+        try:
+            await self._storage.delete(asset.key)
+        except Exception as exc:
+            logger.warning("direct_upload_reject_delete_failed", key=asset.key, error=str(exc))
 
     async def generate_access_url_by_info(
         self,

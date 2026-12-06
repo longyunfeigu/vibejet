@@ -49,3 +49,25 @@ class DocumentParserPort(Protocol):
         content_type: Optional[str] = None,
         filename: Optional[str] = None,
     ) -> ParsedDocument: ...
+
+
+class UnavailableDocumentParser:
+    """配置的解析器构造不出来（可选依赖没装等）时，由组合根注入的占位实现。
+
+    读取和删除用不到解析器，照常工作；创建和重解析见到它就回 503，不建注定解析不了的文档。
+    正常流程走不到 ``parse``，保留它只是为了满足端口；真被调用就按解析失败记到文档上。
+    """
+
+    name = "unavailable"
+
+    async def parse(
+        self,
+        data: bytes,
+        *,
+        content_type: Optional[str] = None,
+        filename: Optional[str] = None,
+    ) -> ParsedDocument:
+        raise DocumentParserError(
+            code="document.parse.internal_error",
+            message="document parser is not available",
+        )

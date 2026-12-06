@@ -6,18 +6,29 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
-from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-class GrpcTlsSettings(BaseModel):
+class SettingsGroup(BaseModel):
+    """分组配置（`<GROUP>__<KEY>`）的基类：组里没有的键启动即失败。
+
+    Settings 的 extra="forbid" 只管顶层键；嵌套模型默认忽略多余字段，拼错的
+    DATABASE__POOL_SIZEE=5 会被静默丢掉、照旧用默认值。新增分组必须继承本类
+    （tests/test_property_contracts_invariants.py 逐组检查）。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class GrpcTlsSettings(SettingsGroup):
     enabled: bool = False
     cert: Optional[str] = None
     key: Optional[str] = None
     ca: Optional[str] = None
 
 
-class GrpcSettings(BaseModel):
+class GrpcSettings(SettingsGroup):
     enabled: bool = False
     host: str = "0.0.0.0"  # nosec B104
     port: int = 50051
@@ -39,7 +50,7 @@ _KAFKA_DRIVER_UNSUPPORTED = (
 )
 
 
-class KafkaSettings(BaseModel):
+class KafkaSettings(SettingsGroup):
     # Provider/driver（driver 只剩 aiokafka）
     provider: str = Field(default="kafka")
     driver: Literal["aiokafka"] = Field(default="aiokafka")
@@ -97,7 +108,7 @@ class KafkaSettings(BaseModel):
         return value
 
 
-class RedisSettings(BaseModel):
+class RedisSettings(SettingsGroup):
     url: Optional[str] = None
     max_connections: int = 10
     default_ttl: int = 300
@@ -106,12 +117,12 @@ class RedisSettings(BaseModel):
     required: bool = False
 
 
-class IdempotencySettings(BaseModel):
+class IdempotencySettings(SettingsGroup):
     lock_ttl_seconds: int = 30
     result_ttl_seconds: int = 24 * 60 * 60
 
 
-class DatabaseSettings(BaseModel):
+class DatabaseSettings(SettingsGroup):
     url: str = "postgresql+asyncpg://user:password@localhost/userdb"
     # 连接池（仅网络型数据库生效，SQLite 忽略；见 infrastructure/database.py）。
     # 容量公式：WORKERS × (pool_size + max_overflow) 必须小于数据库 max_connections。
@@ -129,7 +140,7 @@ class DatabaseSettings(BaseModel):
     pool_recycle: int = 1800
 
 
-class LLMSettings(BaseModel):
+class LLMSettings(SettingsGroup):
     provider: str = "openai"
     api_key: Optional[str] = None
     base_url: Optional[str] = None
@@ -142,7 +153,7 @@ class LLMSettings(BaseModel):
     required: bool = False
 
 
-class StorageSettings(BaseModel):
+class StorageSettings(SettingsGroup):
     type: str = "local"  # local, s3, oss
     bucket: Optional[str] = None
     region: Optional[str] = None
@@ -174,16 +185,17 @@ class StorageSettings(BaseModel):
     required: bool = False
 
 
-class DocumentSettings(BaseModel):
+class DocumentSettings(SettingsGroup):
     """文档解析配置：解析器二选一（环境变量 DOCUMENT__PARSER），不混用、不静默降级。"""
 
     parser: str = "markitdown"  # markitdown | textin
-    # 单文件解析输入上限（防止超大文件拖垮 worker / 烧穿按页计费额度）
+    # 单文件解析上限（防止超大文件拖垮 worker / 烧穿按页计费额度）：源文件和解析出的 Markdown
+    # 都按它卡，超过的不解析 / 不落库
     max_parse_bytes: int = 50 * 1024 * 1024  # 50MB
     # parsing 状态超过该秒数视为孤儿任务（如进程重启丢失 BackgroundTasks），
-    # 允许 reparse 强制恢复
+    # 允许 reparse 强制恢复；0 = 不做孤儿恢复
     parsing_stale_seconds: int = 900
-    # markitdown 本地转换超时（应明显小于 parsing_stale_seconds）
+    # markitdown 本地转换超时（必须小于 parsing_stale_seconds，见 _validate_claim_timing）
     markitdown_timeout: int = 600
     # 初始化失败时 fail-fast（True）还是降级继续启动（False）
     required: bool = False
@@ -192,6 +204,24 @@ class DocumentSettings(BaseModel):
     textin_secret_code: Optional[str] = None
     textin_base_url: str = "https://api.textin.com"
     textin_timeout: int = 120
+
+    @model_validator(mode="after")
+    def _validate_claim_timing(self):
+        # 认领协议的前提：解析器要在自己的认领被判成孤儿之前放弃。否则还在正常解析的 worker 会被
+        # reparse 顶替，同一份文件解析两遍（TextIn 计两次费）。只查当前选用的解析器的超时
+        if self.parsing_stale_seconds < 0:
+            raise ValueError(
+                "DOCUMENT__PARSING_STALE_SECONDS 不能是负数（0 = 不做孤儿恢复），"
+                f"当前: {self.parsing_stale_seconds}"
+            )
+        name = "TEXTIN_TIMEOUT" if self.parser == "textin" else "MARKITDOWN_TIMEOUT"
+        timeout = self.textin_timeout if self.parser == "textin" else self.markitdown_timeout
+        if self.parsing_stale_seconds and timeout >= self.parsing_stale_seconds:
+            raise ValueError(
+                f"DOCUMENT__{name}（{timeout}s）必须小于 "
+                f"DOCUMENT__PARSING_STALE_SECONDS（{self.parsing_stale_seconds}s）"
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_parser(self):
@@ -206,19 +236,21 @@ class DocumentSettings(BaseModel):
         return self
 
 
-class AuthSettings(BaseModel):
-    # JWT 签名使用顶层 SECRET_KEY
-    algorithm: str = "HS256"
+class AuthSettings(SettingsGroup):
+    # JWT 签名使用顶层 SECRET_KEY。签发和验证共用这一把密钥，所以只有 HMAC 系列能用：
+    # RS*/ES*/PS*/EdDSA 要一对密钥，"none" 不签名，拼错的名字 PyJWT 不认识——这些值在启动时
+    # 就拒绝，不留到每次登录时才 500
+    algorithm: Literal["HS256", "HS384", "HS512"] = "HS256"
     access_token_ttl_seconds: int = 30 * 60
     refresh_token_ttl_seconds: int = 7 * 24 * 60 * 60
 
 
-class MetricsSettings(BaseModel):
+class MetricsSettings(SettingsGroup):
     enabled: bool = False
     access_token: Optional[str] = None
 
 
-class TracingSettings(BaseModel):
+class TracingSettings(SettingsGroup):
     enabled: bool = False
     exporter: str = "console"
     otlp_endpoint: Optional[str] = None
@@ -226,7 +258,7 @@ class TracingSettings(BaseModel):
     expose_trace_id: bool = False
 
 
-class HealthSettings(BaseModel):
+class HealthSettings(SettingsGroup):
     db_timeout_seconds: float = 5.0
     redis_timeout_seconds: float = 3.0
     storage_timeout_seconds: float = 5.0
@@ -462,7 +494,8 @@ class Settings(BaseSettings):
                 "SECRET_KEY 是公开的模板/弱默认值，禁止使用。"
                 "请生成随机密钥，例如：openssl rand -hex 32"
             )
-        if len(self.SECRET_KEY) < MIN_SECRET_KEY_LENGTH:
+        # 去掉首尾空白再量长度：32 个空格、或一个字符加 31 个空格，都不算 32 个字符的密钥
+        if len(self.SECRET_KEY.strip()) < MIN_SECRET_KEY_LENGTH:
             raise ValueError(
                 f"SECRET_KEY 长度不足 {MIN_SECRET_KEY_LENGTH} 字符，签名强度不够。"
                 "请生成随机密钥，例如：openssl rand -hex 32"

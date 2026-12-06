@@ -232,6 +232,9 @@ msgstr "文档尚未解析完成"
 msgid "document.already_processing"
 msgstr "文档正在解析中，请稍后重试"
 
+msgid "document.parser_unavailable"
+msgstr "文档解析服务暂不可用"
+
 msgid "document.create.success"
 msgstr "文档已创建，解析进行中"
 

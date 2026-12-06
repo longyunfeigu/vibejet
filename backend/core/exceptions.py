@@ -4,12 +4,14 @@
 
 import traceback
 import uuid
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette import status as http_status
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from core.i18n import get_locale, t
 from core.logging_config import get_logger
@@ -34,9 +36,52 @@ class RateLimitException(BusinessException):
         )
 
 
+class UnhandledExceptionMiddleware:
+    """没人处理的异常，在中间件栈里面就变成 500 响应（纯 ASGI）。
+
+    Starlette 把 ``Exception`` 的处理器挂在最外层的 ServerErrorMiddleware 上，在 CORS、RequestID
+    这些中间件之外：从那里发出的 500 没有 X-Request-ID，也没有 CORS 头（跨域页面连 500 的内容
+    都读不到）；debug 模式下它还会抢先回一页纯文本 traceback，信封轮不到。
+
+    所以在里面先把响应发出去，让它照常穿过外层中间件。异常继续往外抛：日志中间件和服务器
+    照旧记得到它，ServerErrorMiddleware 看到响应已经开始就不会再发一次。
+    """
+
+    def __init__(
+        self, app: ASGIApp, handler: Callable[[Request, Exception], Awaitable[JSONResponse]]
+    ) -> None:
+        self.app = app
+        self.handler = handler
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def send_wrapper(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception as exc:
+            # 响应头已经发出去（流式响应中途出错）就没法再换成 500，只能往外抛
+            if not response_started:
+                response = await self.handler(Request(scope, receive), exc)
+                await response(scope, receive, send)
+            raise
+
+
 def register_exception_handlers(app: FastAPI):
     """
     注册全局异常处理器
+
+    会给 app 加一个中间件（UnhandledExceptionMiddleware）。Starlette 里后加的中间件在外层，
+    所以要让 500 带上其他中间件加的响应头，就在加那些中间件**之前**调用本函数（见 main.py）。
 
     Args:
         app: FastAPI应用实例
@@ -113,8 +158,10 @@ def register_exception_handlers(app: FastAPI):
             content=response.model_dump(mode="json"),
         )
 
-    @app.exception_handler(HTTPException)
-    async def http_exception_handler(request: Request, exc: HTTPException):
+    # 注册在 Starlette 的基类上：路由层自己抛的 404（没有这个路径）/ 405（方法不对）是基类，
+    # 只注册 fastapi.HTTPException 接不到它们，会落到 FastAPI 默认的 {"detail": ...}
+    @app.exception_handler(StarletteHTTPException)
+    async def http_exception_handler(request: Request, exc: StarletteHTTPException):
         """处理HTTP异常"""
         request_id = getattr(getattr(request, "state", object()), "request_id", None) or str(
             uuid.uuid4()
@@ -175,15 +222,26 @@ def register_exception_handlers(app: FastAPI):
             message_key="error.internal",
         )
 
-        # 记录日志（使用结构化日志）
-        logger.error(
-            "unhandled_exception",
-            request_id=request_id,
-            error=str(exc),
-            exc_info=True,
-        )
+        # 记录日志（使用结构化日志）。同一个异常会让本处理器跑两次：先在中间件栈里
+        # （UnhandledExceptionMiddleware，响应从这里发出），异常继续往外抛后，Starlette 最外层的
+        # ServerErrorMiddleware 再调一次（响应已经开始，它那次不会再发）。只记第一次，
+        # 否则一次崩溃在日志和告警里算成两次
+        state = getattr(request, "state", None)
+        if not getattr(state, "unhandled_exception_logged", False):
+            logger.error(
+                "unhandled_exception",
+                request_id=request_id,
+                error=str(exc),
+                exc_info=True,
+            )
+            if state is not None:
+                state.unhandled_exception_logged = True
 
         return JSONResponse(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
             content=response.model_dump(mode="json"),
         )
+
+    # 同一个处理器再挂进中间件栈：路由里抛出的异常由它在里面处理（见 UnhandledExceptionMiddleware），
+    # 上面注册在 ServerErrorMiddleware 上的那份只剩兜底——接中间件自己抛的异常
+    app.add_middleware(UnhandledExceptionMiddleware, handler=global_exception_handler)

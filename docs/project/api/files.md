@@ -45,7 +45,7 @@ presign 与中转上传同一条规则；文件名或内容类型含空字符 �
 
 - 确认时以存储 HEAD 回来的**真实对象**复核 presign 策略：实际大小超过 `storage.presign_max_size`、
   与 presign 时声明的 `size_bytes` 不一致（声明为 0 视为未声明），或实际类型不在
-  `storage.presign_content_types` 内 → 尽力删除存储对象、资产软删，返回
+  `storage.presign_content_types` 内 → 资产软删、再尽力删除存储对象，返回
   `FileTooLarge` / `validation.failed` / `UnsupportedMimeType`（`PARAM_VALIDATION_ERROR (10003)` / 422）。
 - 上一条的"删对象 + 软删资产"只处置**还没确认过**（pending）的上传。对已经 active 的资产再调确认：
   合规 → 200 并刷新元数据；不合规 → 同样的 422，但对象和资产都不动——active 的资产可能是中转上传来的
@@ -53,6 +53,6 @@ presign 与中转上传同一条规则；文件名或内容类型含空字符 �
 - 对象尚未上传到存储 → `FILE_NOT_UPLOADED (20005)` / HTTP 409（`message_key=file.not_uploaded`），
   资产状态不变（pending 的可在上传完成后重试）。
 - 激活写入守卫 `deleted_at IS NULL`：确认期间资产被并发删除 → 404，不会被复活。
-- 已知残余限制："不动 active 资产"按请求开始时读到的状态判断。一个确认请求看到不合规对象、还没清理时，所有者重新上传了合规对象
-  并被另一个确认请求激活，前一个请求的清理仍会删掉它（`backend/tests/test_property_storage_invariants.py` 的
-  `test_a_confirmed_upload_survives_a_stale_confirm` 钉着这条反例）。
+- 拒收的清理以库里的当前状态为准：软删写入守卫 `status = 'pending'`，写入生效后才删存储对象。一个确认请求看到
+  不合规对象、还没清理时，所有者重新上传了合规对象并被另一个确认请求激活 → 前一个请求照旧返回 422，但它的写入不生效，
+  对象和资产都不动；清理前资产已被并发删除时同样不再删对象。

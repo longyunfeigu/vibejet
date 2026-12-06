@@ -47,6 +47,7 @@ from unittest import mock
 import httpx
 import jwt
 import pytest
+import structlog
 from babel.messages.pofile import read_po
 from fastapi import FastAPI
 from hypothesis import example, given, settings
@@ -55,6 +56,7 @@ from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.requests import Request
+from starlette.responses import StreamingResponse
 
 import api.middleware.logging as logging_mw
 import api.middleware.metrics as metrics_mw
@@ -65,6 +67,7 @@ from api import dependencies as deps
 from api.docs import _map_locale_to_swagger_lang
 from api.middleware.locale import LocaleMiddleware
 from api.middleware.metrics import PrometheusMiddleware
+from api.middleware.request_id import RequestIDMiddleware
 from api.utils.rate_limit import rate_limit
 from application.dto import LoginRequestDTO, RegisterRequestDTO
 from application.ports.oauth import GoogleIdentity, OAuthIdentity
@@ -75,6 +78,7 @@ from core.config import settings as app_settings
 from core.exceptions import RateLimitException, register_exception_handlers
 from core.observability import metrics as metrics_registry
 from domain.common.exceptions import BusinessException, InvalidTokenException
+from domain.user.oauth_account import is_placeholder_email, placeholder_email
 from infrastructure.external.google import GoogleAuthCodeExchanger
 from infrastructure.external.http_client import LazyAsyncClient
 from infrastructure.external.lark import LarkAuthCodeExchanger
@@ -372,9 +376,9 @@ def _returns_a_subject(provider: JwtTokenProvider, token: str) -> bool:
 
 
 # invariant [TESTED; exhaustive over PyJWT's algorithm registry (read from the library) x a
-# hand-listed list of 2 unsigned tokens]: AUTH__ALGORITHM is a free-form string, yet no value
-# PyJWT knows makes the provider accept an unsigned token (a wrong value breaks sign-in, it
-# never opens it)
+# hand-listed list of 2 unsigned tokens]: the provider takes any algorithm name (the settings
+# only let the three HMAC names through, see the next test), yet no value PyJWT knows makes it
+# accept an unsigned token (a wrong value breaks sign-in, it never opens it)
 def test_no_configurable_algorithm_accepts_an_unsigned_token() -> None:
     accepted = []
     for configured in ALGORITHMS:
@@ -396,15 +400,29 @@ def _can_issue(algorithm: str) -> bool:
     return True
 
 
-# invariant [COUNTEREXAMPLE; latent, needs an operator to set AUTH__ALGORITHM to such a value]:
-# a token algorithm the app cannot sign with stops startup
-@counterexample("AUTH__ALGORITHM is unchecked: RS256, 'none' or a typo boot, then sign-in is 500")
+# invariant [TESTED; exhaustive over PyJWT's algorithm registry (read from the library) plus one
+# hand-written typo]: a token algorithm the app cannot sign with stops startup
 def test_an_unusable_token_algorithm_never_boots() -> None:
     unusable = [name for name in [*ALGORITHMS, "HS265"] if not _can_issue(name)]
     premise(len(unusable) >= 2, "some algorithms cannot sign with a shared secret")
     booted = [name for name in unusable if _boots(auth={"algorithm": name})]
-    all_or_none(booted, unusable)
     assert booted == []
+
+
+# invariant [TESTED; exhaustive over PyJWT's algorithm registry (read from the library)]: an
+# algorithm that does boot is one the provider can use end to end: it signs a token and accepts
+# it back (RS256 with a PEM private key as SECRET_KEY signs, then fails to verify, so "can
+# sign" alone is not the test)
+def test_every_token_algorithm_that_boots_signs_and_verifies() -> None:
+    bootable = [name for name in ALGORITHMS if _boots(auth={"algorithm": name})]
+    assert bootable == ["HS256", "HS384", "HS512"]
+    with warnings.catch_warnings():
+        # HS384/HS512 warn that this file's test key is shorter than their digest
+        warnings.simplefilter("ignore")
+        for name in bootable:
+            provider = JwtTokenProvider(secret_key=SECRET, algorithm=name)
+            token = provider.issue_pair(subject="7").access_token
+            assert provider.verify(token, expected_type="access") == "7"
 
 
 # invariant [TESTED]: no single-character substitution of a valid token is accepted (every
@@ -651,9 +669,8 @@ def test_the_limiter_never_yields_between_checking_and_recording() -> None:
     assert yields == []
 
 
-# invariant [COUNTEREXAMPLE; latent, needs more live client addresses within one window than
-# the cap]: the limiter tracks at most _MAX_TRACKED_KEYS clients
-@counterexample("the tracked-client cap only evicts expired entries, so live clients exceed it")
+# invariant [TESTED; one hand-built flood of 4 x the cap live clients]: the limiter tracks at
+# most _MAX_TRACKED_KEYS clients
 async def test_the_limiter_never_tracks_more_clients_than_its_cap() -> None:
     cap = 50
     with _rate_limit(0), mock.patch.object(rate_limit_module, "_MAX_TRACKED_KEYS", cap):
@@ -662,6 +679,25 @@ async def test_the_limiter_never_tracks_more_clients_than_its_cap() -> None:
             await dependency(_caller(f"10.1.{client // 200}.{client % 200}"))
         tracked = len(rate_limit_module._hits)
     assert tracked <= cap
+
+
+# invariant [TESTED; one hand-built scenario]: when the cap pushes live clients out, the ones
+# seen longest ago go first, so a client that keeps calling keeps its count (dropping it would
+# hand it a fresh budget in the middle of its window)
+async def test_the_limiter_forgets_the_clients_seen_longest_ago_first() -> None:
+    cap = 50
+    busy = _caller("10.9.9.9")
+    with _rate_limit(0), mock.patch.object(rate_limit_module, "_MAX_TRACKED_KEYS", cap):
+        dependency = rate_limit("cap-order", limit=2)
+        await dependency(busy)
+        for client in range(cap - 1):
+            await dependency(_caller(f"10.2.0.{client}"))
+        await dependency(busy)  # its second and last admitted request; the table is full
+        for client in range(cap - 1):
+            await dependency(_caller(f"10.3.0.{client}"))  # each newcomer pushes one client out
+        refused = await _attempt(dependency, busy)
+        tracked = len(rate_limit_module._hits)
+    assert refused is not None and tracked <= cap
 
 
 # ---------------------------------------------------------------------------
@@ -689,8 +725,9 @@ async def test_an_unexpected_exception_never_leaks_its_text_to_the_client(
     assert MARKER not in response.text and "Traceback" not in response.text
 
 
-# invariant [COUNTEREXAMPLE]: every response carries X-Request-ID and the CORS headers
-@counterexample("the 500 for an unhandled exception has neither X-Request-ID nor CORS headers")
+# invariant [TESTED; one crashing dependency on the real app]: every response carries
+# X-Request-ID and the CORS headers, the 500 for an unhandled exception included, and the id in
+# its body is the one in the header
 async def test_a_500_carries_the_request_id_and_cors_headers_like_every_other_response() -> None:
     origin = app_settings.CORS_ORIGINS[0]
     with _rate_limit(0), _crashing_auth_service(RuntimeError("database is down")):
@@ -703,12 +740,82 @@ async def test_a_500_carries_the_request_id_and_cors_headers_like_every_other_re
     premise(response.status_code == 500, "a crashing dependency is answered with 500")
     expected = ["x-request-id", "access-control-allow-origin"]
     missing = [name for name in expected if name not in response.headers]
-    all_or_none(missing, expected)
     assert missing == []
+    assert response.json()["error"]["request_id"] == response.headers["x-request-id"]
 
 
-# invariant [COUNTEREXAMPLE]: every error response uses the {code, message, data, error} envelope
-@counterexample("router-level 404 and 405 are answered as {'detail': ...}, not the envelope")
+# invariant [TESTED; one crashing dependency on the real app]: a crash is reported once. Its
+# handler runs twice (inside the middleware stack, where the 500 is built, and again in
+# Starlette's outermost ServerErrorMiddleware once the exception is re-raised); only the first
+# run writes the `unhandled_exception` error line, so alerting counts one crash as one.
+async def test_a_crash_is_logged_as_unhandled_once() -> None:
+    crash = _crashing_auth_service(RuntimeError("database is down"))
+    with structlog.testing.capture_logs() as logs, _rate_limit(0), crash:
+        async with _client(app) as client:
+            response = await client.post(
+                "/api/v1/auth/login", json={"username": "someone", "password": "secret-pw"}
+            )
+    premise(response.status_code == 500, "a crashing dependency is answered with 500")
+    assert [entry["event"] for entry in logs].count("unhandled_exception") == 1
+
+
+async def _sent_and_raised(
+    asgi_app: Any, path: str
+) -> tuple[list[dict[str, Any]], BaseException | None]:
+    """What the app sent for one GET, and the exception it let through to the server, if any."""
+    sent: list[dict[str, Any]] = []
+
+    async def collecting(scope: Any, receive: Any, send: Any) -> None:
+        async def keep(message: dict[str, Any]) -> None:
+            sent.append(message)
+            await send(message)
+
+        await asgi_app(scope, receive, keep)
+
+    try:
+        await _asgi_call(collecting, path=path)
+    except Exception as error:  # noqa: BLE001 - which exception gets out is what is asked
+        return sent, error
+    return sent, None
+
+
+# invariant [TESTED; 2 hand-built crashes (before any response, after the response has started)
+# x debug on and off]: a crash is answered exactly once and still reaches the server, which is
+# where the traceback gets logged. Before the headers went out the answer is the 500; after,
+# nothing more is started.
+async def test_a_crash_is_answered_once_and_still_reaches_the_server() -> None:
+    async def half_a_body() -> Any:
+        yield b"first chunk"
+        raise RuntimeError("boom")
+
+    observed = {}
+    for debug in (False, True):
+        crashing = FastAPI(debug=debug)
+        register_exception_handlers(crashing)
+
+        @crashing.get("/early")
+        async def _early() -> None:
+            raise RuntimeError("boom")
+
+        @crashing.get("/late")
+        async def _late() -> StreamingResponse:
+            return StreamingResponse(half_a_body())
+
+        for path in ("/early", "/late"):
+            sent, raised = await _sent_and_raised(crashing, path)
+            started = [m["status"] for m in sent if m["type"] == "http.response.start"]
+            observed[(debug, path)] = (started, type(raised).__name__)
+    assert observed == {
+        (False, "/early"): ([500], "RuntimeError"),
+        (False, "/late"): ([200], "RuntimeError"),
+        (True, "/early"): ([500], "RuntimeError"),
+        (True, "/late"): ([200], "RuntimeError"),
+    }
+
+
+# invariant [TESTED; one unknown path and one wrong method on the real app]: every error
+# response uses the {code, message, data, error} envelope, the router's own 404 and 405
+# included; the 405 still says which methods are allowed
 async def test_unknown_paths_and_wrong_methods_are_answered_with_the_envelope() -> None:
     async with _client(app) as client:
         responses = {
@@ -718,13 +825,17 @@ async def test_unknown_paths_and_wrong_methods_are_answered_with_the_envelope() 
     statuses = [response.status_code for response in responses.values()]
     premise(statuses == [404, 405], "the router answers these two with 404 and 405")
     bare = [name for name, response in responses.items() if set(response.json()) != ENVELOPE]
-    all_or_none(bare, list(responses))
     assert bare == []
+    assert responses["unknown path"].json()["code"] == BusinessCode.NOT_FOUND
+    assert responses["wrong method"].json()["code"] == BusinessCode.BUSINESS_ERROR
+    assert responses["wrong method"].headers["allow"] == "POST"
+    for response in responses.values():
+        assert response.json()["error"]["request_id"] == response.headers["x-request-id"]
 
 
-# invariant [COUNTEREXAMPLE; DEBUG mode only]: an unhandled exception is still the JSON envelope,
-# now with the traceback under error.details (what the `if app.debug:` branch is written for)
-@counterexample("with debug on Starlette answers first (text/plain); that branch never runs")
+# invariant [TESTED; DEBUG mode only; one crashing route]: an unhandled exception is still the
+# JSON envelope, now with the traceback under error.details (what the `if app.debug:` branch is
+# written for)
 async def test_the_500_envelope_is_also_what_debug_mode_returns() -> None:
     debug_app = FastAPI(debug=True)
     register_exception_handlers(debug_app)
@@ -737,6 +848,9 @@ async def test_the_500_envelope_is_also_what_debug_mode_returns() -> None:
         response = await client.get("/crash")
     premise(response.status_code == 500, "the crash is answered with 500")
     assert response.headers["content-type"].startswith("application/json")
+    body = response.json()
+    assert set(body) == ENVELOPE and body["code"] == BusinessCode.SYSTEM_ERROR
+    assert "RuntimeError: boom" in body["error"]["details"]["traceback"]
 
 
 # ---------------------------------------------------------------------------
@@ -816,10 +930,9 @@ async def test_language_sources_are_consulted_in_the_documented_order() -> None:
     assert wrong == []
 
 
-# invariant [COUNTEREXAMPLE]: Accept-Language picks the supported language the client ranks
-# highest. The parser returns the client's top-ranked tag whether or not it is supported, and
-# an unsupported tag then falls back to "en" without looking at the next one.
-@counterexample("only the top-ranked tag is looked at: 'zh-TW,zh;q=0.9,en;q=0.8' is served 'en'")
+# invariant [TESTED; exhaustive over a hand-listed list of 2 headers]: Accept-Language picks the
+# supported language the client ranks highest: an unsupported first choice moves on to the
+# next tag instead of falling back to "en"
 async def test_accept_language_falls_through_to_the_best_supported_language() -> None:
     weighted = await _negotiated_locale(headers={"accept-language": "zh-CN;q=0,en"})
     premise(weighted == "en", "q weights are read at all ('zh-CN;q=0,en' is served 'en')")
@@ -832,15 +945,45 @@ async def test_accept_language_falls_through_to_the_best_supported_language() ->
         for header, best in preferences.items()
         if await _negotiated_locale(headers={"accept-language": header}) != best
     ]
-    all_or_none(wrong, list(preferences))
     assert wrong == []
 
 
-# invariant [COUNTEREXAMPLE; latent, only where the .mo catalogs were not compiled]: a client
+SUPPORTED_TAGS = {
+    "zh-CN": "zh_Hans",
+    "zh": "zh_Hans",
+    "zh-Hans": "zh_Hans",
+    "en": "en",
+    "en-GB": "en",
+}
+OTHER_TAGS = ["fr", "ja", "zh-TW", "de-DE", "*"]
+weighted_tags = st.lists(
+    st.tuples(
+        st.sampled_from([*SUPPORTED_TAGS, *OTHER_TAGS]),
+        st.sampled_from([None, "0", "0.3", "0.5", "0.8", "1"]),
+    ),
+    max_size=5,
+)
+
+
+# invariant [TESTED]: for any list of weighted tags, the language served is the one of the
+# highest-weighted tag we have a catalog for (equal weights: the one written first; q=0: never
+# that one), and "en" when there is none
+@given(preferences=weighted_tags)
+@settings(max_examples=100)
+async def test_accept_language_serves_the_best_ranked_supported_language(
+    preferences: list[tuple[str, str | None]],
+) -> None:
+    header = ",".join(tag if q is None else f"{tag};q={q}" for tag, q in preferences)
+    acceptable = [(tag, float(q or 1)) for tag, q in preferences if q != "0"]
+    ranked = sorted(acceptable, key=lambda item: -item[1])  # stable: ties keep written order
+    best = next((SUPPORTED_TAGS[tag] for tag, _ in ranked if tag in SUPPORTED_TAGS), "en")
+    assert await _negotiated_locale(headers={"accept-language": header}) == best
+
+
+# invariant [TESTED; one 422 and one 200 on the real app, with gettext finding no .mo]: a client
 # never sees a raw catalog key as the message. The .mo files are gitignored; the Docker image
 # compiles them, a fresh checkout does not until someone runs `pybabel compile`, and neither
-# does CI.
-@counterexample("with no compiled .mo (fresh clone, CI) a 422 says 'validation.failed'")
+# does CI: there the .po source is read instead.
 async def test_no_raw_message_key_reaches_the_client_when_catalogs_are_not_compiled() -> None:
     # What gettext hands back (fallback=True) when no .mo file exists for the locale.
     untranslated = gettext.NullTranslations()
@@ -852,8 +995,25 @@ async def test_no_raw_message_key_reaches_the_client_when_catalogs_are_not_compi
     premise(invalid.status_code == 422 and home.status_code == 200, "both requests are served")
     keys = ["validation.failed", "welcome"]
     shown = [key for key in keys if key in (invalid.json()["message"], home.json()["message"])]
-    all_or_none(shown, keys)
     assert shown == []
+
+
+# invariant [PROVED-EXHAUSTIVE]: with nothing compiled, every message id of every .po catalog
+# (read from locales/) is translated to that catalog's own text; a locale with no catalog at
+# all still answers (with the key), it does not raise
+def test_the_source_catalog_translates_every_message_when_nothing_is_compiled() -> None:
+    untranslated = gettext.NullTranslations()
+    uncompiled = mock.patch.object(i18n.gettext, "translation", return_value=untranslated)
+    catalogs = _catalogs()
+    assert len(catalogs) >= 2
+    wrong = []
+    with uncompiled, mock.patch.dict(i18n._translators, clear=True):
+        for locale, messages in catalogs.items():
+            translator = i18n._get_translator(locale)
+            wrong += [(locale, key) for key in messages if translator.gettext(key) != messages[key]]
+        unknown = i18n._get_translator("no-such-locale").gettext("welcome")
+    assert wrong == []
+    assert unknown == "welcome"
 
 
 # ---------------------------------------------------------------------------
@@ -876,23 +1036,51 @@ async def test_the_request_id_is_the_same_in_the_header_and_the_error_body(
     assert returned == request_id if request_id else uuid.UUID(returned)
 
 
-# invariant [COUNTEREXAMPLE]: a client-supplied X-Request-ID is bounded before it is logged and
-# echoed. Taking the client's id is deliberate; the gap is that the app sets no limit, so
-# whatever the HTTP server allows for one header gets through (that limit was not measured).
-@counterexample("X-Request-ID is echoed and bound to every log line verbatim, at any length")
+# invariant [TESTED; one 4000-character id on the real app]: a client-supplied X-Request-ID is
+# bounded before it is logged and echoed. Taking the client's id is deliberate; one over the
+# bound is replaced, the request is still served.
 async def test_a_client_supplied_request_id_is_bounded() -> None:
     oversized = "A" * 4000
     async with _client(app) as client:
         response = await client.get("/api/v1/auth/me", headers={"x-request-id": oversized})
     assert len(response.headers["x-request-id"]) <= 128
+    assert response.status_code == 401  # served as usual (no login), not refused for the header
 
 
-# invariant [COUNTEREXAMPLE; DEBUG mode only]: no credential value is ever written to the request
-# log. Logging a body that is not `application/json` as plain text is deliberate (pinned, for
-# text/plain and for no content type, by tests/test_http_logging_middleware.py::
-# test_other_bodies_are_logged_as_decoded_text); the gap is that the login route also accepts
-# JSON sent under another JSON media type, and then that text contains the password.
-@counterexample("in DEBUG a JSON body sent as application/vnd.api+json is logged unredacted")
+# invariant [TESTED]: whatever a client sends as X-Request-ID (any latin-1 text, which is all a
+# header can carry), the id that is used, bound to the log context and echoed, is that very
+# value when it is 1 to 128 visible ASCII characters and a freshly minted UUID otherwise
+@given(
+    request_id=st.one_of(
+        st.text(alphabet=st.characters(min_codepoint=0x20, max_codepoint=0xFF), max_size=140),
+        st.text(alphabet=ALNUM + "-_.:/=+", min_size=120, max_size=140),
+    )
+)
+@example(request_id="A" * 128)
+@example(request_id="A" * 129)
+@example(request_id="two words")
+@example(request_id="tab\there")
+@settings(max_examples=80)
+async def test_a_client_request_id_is_kept_only_when_short_and_visible(request_id: str) -> None:
+    bound = []
+
+    async def handler(scope: Any, receive: Any, send: Any) -> None:
+        bound.append(structlog.contextvars.get_contextvars().get("request_id"))
+        await _ok_app(scope, receive, send)
+
+    sent = await _asgi_call(RequestIDMiddleware(handler), headers={"x-request-id": request_id})
+    returned = dict(sent[0]["headers"])[b"x-request-id"].decode("latin-1")
+    acceptable = 1 <= len(request_id) <= 128 and all("!" <= ch <= "~" for ch in request_id)
+    assert bound == [returned]
+    assert returned == request_id if acceptable else uuid.UUID(returned)
+
+
+# invariant [TESTED; DEBUG mode only; one login sent as application/vnd.api+json]: no credential
+# value is ever written to the request log. Logging a body that is not JSON as plain text is
+# deliberate (pinned, for text/plain and for no content type, by
+# tests/test_http_logging_middleware.py::test_other_bodies_are_logged_as_decoded_text); the
+# login route also accepts JSON sent under another JSON media type, and that one is redacted
+# like application/json.
 async def test_a_password_is_not_logged_whatever_content_type_carries_it() -> None:
     service, repo, _probe = _probed_service()
     repo.users[1] = _user("bob", id=1, hashed_password=f"h${MARKER}")
@@ -912,10 +1100,35 @@ async def test_a_password_is_not_logged_whatever_content_type_carries_it() -> No
     assert MARKER not in recorder.dump()
 
 
-# invariant [COUNTEREXAMPLE; DEBUG mode only]: no credential value is ever written to the
-# request log. The depths are a scan, not a list of counterexamples: which of them overflow
-# the redactor's recursion depends on the interpreter's stack.
-@counterexample("redaction fails open: a body nested a few hundred levels deep is logged as sent")
+# invariant [TESTED; DEBUG mode only]: under any `application/<something>+json` media type (any
+# case, with or without parameters), which is what FastAPI parses as JSON besides
+# application/json, a credential field of the body is redacted in the log
+@given(
+    vendor=st.text(alphabet=ALNUM + ".-", min_size=1, max_size=12),
+    parameter=st.sampled_from(["", "; charset=utf-8", " ;charset=UTF-8"]),
+    upper=st.booleans(),
+)
+@settings(max_examples=40)
+async def test_credentials_are_redacted_under_every_json_media_type(
+    vendor: str, parameter: str, upper: bool
+) -> None:
+    media_type = f"application/{vendor}+json"
+    content_type = (media_type.upper() if upper else media_type) + parameter
+    with _logging_middleware(debug=True) as (middleware, recorder):
+        await _asgi_call(
+            middleware,
+            method="POST",
+            headers={"content-type": content_type},
+            body=json.dumps({"username": "bob", "password": MARKER}).encode(),
+        )
+    premise(recorder.events[-1].get("body") is not None, "the body is logged")
+    assert MARKER not in recorder.dump()
+    assert recorder.events[-1]["body"] == {"username": "bob", "password": "***"}
+
+
+# invariant [TESTED; DEBUG mode only; a hand-listed scan of 9 nesting depths]: no credential
+# value is ever written to the request log. Which depths overflow the redactor's recursion
+# depends on the interpreter's stack; where it overflows, that part is not logged at all.
 async def test_redaction_does_not_give_up_on_a_deeply_nested_body() -> None:
     leaked_at = []
     for depth in range(100, 1000, 100):  # 900 levels still fit the default 2048-byte capture
@@ -933,11 +1146,11 @@ async def test_redaction_does_not_give_up_on_a_deeply_nested_body() -> None:
     assert leaked_at == []
 
 
-# invariant [COUNTEREXAMPLE]: no credential value is ever written to the request log. Logging
-# the Referer is deliberate (pinned by tests/test_http_logging_middleware.py::
-# test_request_and_response_are_logged_with_process_time_header); the gap is its query string,
-# which, unlike the request's own, is not redacted.
-@counterexample("the Referer header is logged raw, so '?code=…' of an OAuth callback is logged")
+# invariant [TESTED; one OAuth callback address]: no credential value is ever written to the
+# request log. Logging the Referer is deliberate (pinned by
+# tests/test_http_logging_middleware.py::
+# test_request_and_response_are_logged_with_process_time_header); its query string is redacted
+# like the request's own.
 async def test_an_oauth_code_in_the_referer_is_not_logged() -> None:
     referer = f"https://app.example.com/auth/callback?code={MARKER}&state=xyz"
     with _logging_middleware(debug=False) as (middleware, recorder):
@@ -949,6 +1162,51 @@ async def test_an_oauth_code_in_the_referer_is_not_logged() -> None:
         )
     premise(bool(recorder.events), "the request is logged")
     assert MARKER not in recorder.dump()
+
+
+async def _logged_referer(referer: str) -> str | None:
+    with _logging_middleware(debug=False) as (middleware, recorder):
+        await _asgi_call(middleware, headers={"referer": referer})
+    logged: str | None = recorder.events[0].get("referer")
+    return logged
+
+
+# invariant [TESTED]: whichever sensitive parameter a Referer carries, and wherever in the
+# query string or the fragment a secret sits, the logged Referer does not contain it; the page
+# address and the other parameters are still there
+@given(
+    key=st.sampled_from(sorted(logging_mw.LoggingMiddleware.SENSITIVE_FIELDS)),
+    upper=st.booleans(),
+    before=st.lists(st.sampled_from(["state=xyz", "tab=2", "q=a+b"]), max_size=2),
+    after=st.lists(st.sampled_from(["state=xyz", "tab=2", "q=a+b"]), max_size=2),
+    in_fragment=st.booleans(),
+)
+@settings(max_examples=60)
+async def test_a_secret_in_the_referer_is_redacted_wherever_it_sits(
+    key: str, upper: bool, before: list[str], after: list[str], in_fragment: bool
+) -> None:
+    secret = f"{key.upper() if upper else key}={MARKER}"
+    kept = "&".join([*before, *after])
+    query = "&".join([*before, secret, *after])
+    page = "https://app.example.com/auth/callback"
+    referer = f"{page}?{kept}#{secret}" if in_fragment else f"{page}?{query}"
+    logged = await _logged_referer(referer)
+    assert logged is not None and MARKER not in logged
+    assert logged.startswith(page)
+    assert all(parameter.split("=")[0] + "=" in logged for parameter in [*before, *after])
+
+
+# invariant [TESTED; exhaustive over a hand-listed list of 4 addresses]: a Referer with nothing
+# to redact is logged as it was sent, minus the fragment
+async def test_a_referer_without_secrets_is_logged_as_sent() -> None:
+    expected = {
+        "https://ref.example/x": "https://ref.example/x",
+        "https://ref.example/x?tab=2&state=xyz": "https://ref.example/x?tab=2&state=xyz",
+        "https://ref.example/x#section": "https://ref.example/x",
+        "not a url at all": "not a url at all",
+    }
+    logged = {referer: await _logged_referer(referer) for referer in expected}
+    assert logged == expected
 
 
 # invariant [TESTED]: logging a request body never changes what the handler receives, and never
@@ -1006,14 +1264,29 @@ def _boots(**values: Any) -> bool:
     return True
 
 
-# invariant [COUNTEREXAMPLE; latent, needs an operator to set such a key]: an accepted SECRET_KEY
-# has at least 32 meaningful characters
-@counterexample("length is measured before stripping: 32 spaces, or 'x' plus 31 spaces, boot")
+# invariant [TESTED; exhaustive over a hand-listed list of 3 padded keys]: an accepted SECRET_KEY
+# has at least 32 characters once the blanks around it are taken off
 def test_a_secret_key_made_of_padding_never_boots() -> None:
     padded = {"blank": " " * 32, "tabs": "\t" * 40, "one character": "x" + " " * 31}
     booted = [name for name, key in padded.items() if _boots(SECRET_KEY=key)]
-    all_or_none(booted, list(padded))
     assert booted == []
+
+
+# invariant [TESTED]: a SECRET_KEY boots exactly when what is left after taking the blanks off
+# both ends is at least 32 characters; blanks inside the key count
+@given(
+    core=st.text(alphabet=ALNUM + " -_", max_size=40).map(str.strip),
+    left=st.text(alphabet=" \t", max_size=40),
+    right=st.text(alphabet=" \t\n", max_size=40),
+)
+@example(core="x" * 32, left="", right="")
+@example(core="x" * 31, left=" ", right=" ")
+@example(core="x" * 15 + "  " + "x" * 15, left="", right="")
+@settings(max_examples=60)
+def test_a_secret_key_boots_exactly_when_its_stripped_length_reaches_the_minimum(
+    core: str, left: str, right: str
+) -> None:
+    assert _boots(SECRET_KEY=left + core + right) == (len(core) >= 32)
 
 
 # invariant [COUNTEREXAMPLE; latent, needs an operator to call production something else and to
@@ -1145,14 +1418,14 @@ def test_account_uniqueness_is_carried_by_one_index_each_in_orm_and_migrations()
         assert "UniqueConstraint" not in constraints
 
 
-# invariant [COUNTEREXAMPLE]: a federated login is only ever attached to an account whose email
-# was proven to belong to that person; nobody else holds a password to it. Linking a verified
+# invariant [TESTED; one hand-built takeover attempt; the password only, see the next test for
+# what is still open]: a federated login is only ever attached to an account whose email was
+# proven to belong to that person; nobody else holds a password to it. Linking a verified
 # identity to an existing account by email is deliberate: documented in
 # docs/project/data/auth.md (linking policy) and pinned by
-# tests/test_auth_google_service.py::test_verified_email_links_to_existing_user. The hole is on
-# the other side: POST /auth/register takes any email with no proof of ownership, so the
-# existing account can be a stranger's, who keeps the password.
-@counterexample("register needs no proof of email ownership; a stranger's account gets linked")
+# tests/test_auth_google_service.py::test_verified_email_links_to_existing_user.
+# POST /auth/register takes any email with no proof of ownership, so the existing account can
+# be a stranger's: the link drops that account's password.
 async def test_a_verified_federated_login_never_lands_in_an_account_a_stranger_can_open() -> None:
     google = _StagedExchanger()
     service, _repo, _probe = _probed_service(google_exchanger=google)
@@ -1176,10 +1449,82 @@ async def test_a_verified_federated_login_never_lands_in_an_account_a_stranger_c
     assert mallorys_account != victims_account
 
 
-# invariant [COUNTEREXAMPLE]: placeholder emails live in a namespace no real sign-up can take, so
-# a new federated identity can always sign in (docs/project/data/auth.md says the synthetic
-# .local domain cannot collide with an existing account; registration accepts such an address)
-@counterexample("'<sub>@feishu.local' is registrable; that identity's first login then gets 409")
+# invariant [COUNTEREXAMPLE]: the same law for a session instead of a password. Tokens are
+# stateless and `users` has no column a token could be checked against, so a refresh token
+# Mallory obtained before the owner's first federated login keeps working, and each refresh
+# hands out a new one: for as long as Mallory keeps refreshing. Closing it needs a schema
+# change (docs/project/data/auth.md, linking policy).
+@counterexample("a session opened before the link survives it; nothing can revoke a token")
+async def test_a_session_opened_before_the_link_does_not_survive_it() -> None:
+    google = _StagedExchanger()
+    service, _repo, _probe = _probed_service(google_exchanger=google)
+    service._tokens = JwtTokenProvider(secret_key=SECRET)  # the real, stateless tokens
+    mallory = RegisterRequestDTO(
+        username="mallory", email="victim@example.com", password="mallory-pw"
+    )
+    await service.register(mallory)
+    session = await service.login(LoginRequestDTO(username="mallory", password="mallory-pw"))
+    google.identity = GoogleIdentity(
+        sub="google-sub-of-the-victim", email="victim@example.com", email_verified=True, name=None
+    )
+    await service.login_with_google("authorization-code")
+    try:
+        await service.refresh(session.refresh_token)
+        outcome = "refreshed"
+    except BusinessException as refused:
+        outcome = f"refused with {BusinessCode(refused.code).name}"
+    assert outcome != "refreshed"
+
+
+# invariant [TESTED; on the real repository, SQLite]: the password is dropped exactly when a
+# verified identity is linked to an account that has one: the row then holds no hash, a later
+# login of the same identity changes nothing, and an unverified identity never touches the
+# account that owns its email
+async def test_linking_drops_the_password_of_exactly_the_linked_account(sqlite_engine: Any) -> None:
+    google = _StagedExchanger()
+    async with sqlite_engine() as engine:
+        session_factory = async_sessionmaker(engine, expire_on_commit=False)
+        service = AuthApplicationService(
+            uow_factory=lambda **kw: SQLAlchemyUnitOfWork(session_factory, **kw),
+            password_hasher=_Probe(),
+            token_provider=FakeTokens(),
+            google_exchanger=google,
+        )
+        for name in ("claimed", "bystander", "unverified"):
+            await service.register(
+                RegisterRequestDTO(
+                    username=name, email=f"{name}@example.com", password=f"{name}-pw"
+                )
+            )
+
+        async def hashes() -> dict[str, str | None]:
+            async with SQLAlchemyUnitOfWork(session_factory, readonly=True) as uow:
+                users = [await uow.user_repository.get_by_id(user_id) for user_id in (1, 2, 3, 4)]
+            return {user.username: user.hashed_password for user in users if user is not None}
+
+        before = await hashes()
+        google.identity = GoogleIdentity(
+            sub="sub-unverified", email="unverified@example.com", email_verified=False, name=None
+        )
+        await service.login_with_google("authorization-code")
+        after_unverified = await hashes()
+        google.identity = GoogleIdentity(
+            sub="sub-claimed", email="claimed@example.com", email_verified=True, name=None
+        )
+        await service.login_with_google("authorization-code")
+        after_link = await hashes()
+        await service.login_with_google("authorization-code")
+        after_second_login = await hashes()
+    assert before == {name: f"h${name}-pw" for name in ("claimed", "bystander", "unverified")}
+    # the unverified identity got an account of its own (no password) and changed nobody else's
+    assert after_unverified == {**before, "sub-unverified": None}
+    assert after_link == {**after_unverified, "claimed": None}
+    assert after_second_login == after_link
+
+
+# invariant [TESTED; one hand-built squatting attempt on the real repository]: placeholder
+# emails live in a namespace no real sign-up can take, so a new federated identity can always
+# sign in (docs/project/data/auth.md: registration refuses addresses in that namespace)
 async def test_nobody_can_block_a_federated_identity_by_registering_its_placeholder(
     sqlite_engine: Any,
 ) -> None:
@@ -1193,16 +1538,61 @@ async def test_nobody_can_block_a_federated_identity_by_registering_its_placehol
             token_provider=FakeTokens(),
             oauth_exchangers={"feishu": feishu},
         )
-        squatter = RegisterRequestDTO(
-            username="squatter", email="on_abc123@feishu.local", password="squatter-pw"
-        )
-        await service.register(squatter)
+        try:
+            squatter = RegisterRequestDTO(
+                username="squatter", email="on_abc123@feishu.local", password="squatter-pw"
+            )
+            await service.register(squatter)
+        except ValidationError:
+            pass  # turned away at the door; either way the identity below must get in
         try:
             await service.login_with_oauth("feishu", "authorization-code")
             outcome = "signed in"
         except BusinessException as refused:
             outcome = f"refused with {BusinessCode(refused.code).name}"
     assert outcome == "signed in"
+
+
+sign_in_providers = st.sampled_from(["google", "feishu", "lark"])
+
+
+# invariant [TESTED]: every placeholder the sign-in path can mint, for any subject a provider
+# may return, in any letter case, is an address registration refuses; that is what keeps the
+# namespace free
+@given(provider=sign_in_providers, subject=st.text(min_size=1, max_size=30), upper=st.booleans())
+@settings(max_examples=100)
+def test_every_placeholder_email_is_refused_by_registration(
+    provider: str, subject: str, upper: bool
+) -> None:
+    minted = placeholder_email(provider, subject)
+    assert is_placeholder_email(minted.upper() if upper else minted)
+    with pytest.raises(ValidationError):
+        RegisterRequestDTO(username="squatter", email=minted, password="squatter-pw")
+
+
+# invariant [TESTED; exhaustive over a hand-listed list of 9 addresses on the real app]: sign-up
+# answers 422 for an address in the placeholder namespace (`<anything>@<one label>.local`) and
+# takes every other address it took before, `.local` domains of more than one label included
+async def test_registration_refuses_only_the_placeholder_namespace() -> None:
+    reserved = ["on_abc123@feishu.local", "x@google.local", "X@LARK.LOCAL", "bob@corp.local"]
+    ordinary = [
+        "bob@example.com",
+        "bob@mail.corp.local",
+        "bob@local.example.com",
+        "local@example.com",
+        "bob@feishu.localhost",
+    ]
+    service, _repo, _probe = _probed_service()
+    statuses = {}
+    with _rate_limit(0), _auth_service_override(service):
+        async with _client(app) as client:
+            for number, email in enumerate([*reserved, *ordinary]):
+                payload = {"username": f"user{number}", "email": email, "password": "long-enough"}
+                response = await client.post("/api/v1/auth/register", json=payload)
+                statuses[email] = response.status_code
+                if email in reserved:
+                    assert response.json()["error"]["field"] == "email"
+    assert statuses == {**dict.fromkeys(reserved, 422), **dict.fromkeys(ordinary, 200)}
 
 
 class _FailingSession:
@@ -1217,41 +1607,111 @@ class _FailingSession:
     async def flush(self) -> None:
         raise self._error
 
+    async def execute(self, statement: Any) -> None:
+        raise self._error
 
-def _postgres_unique_violation(index: str, column: str, value: str) -> IntegrityError:
+
+def _postgres_unique_violation(
+    index: str, column: str, value: str, *, message: str | None = None, chained: bool = True
+) -> IntegrityError:
     """What SQLAlchemy raises for a PostgreSQL unique violation, built from asyncpg's own class.
 
-    The server's wording ('Key (col)=(value) already exists.') is reproduced from PostgreSQL's
-    standard message; this was not run against a live server.
+    The server's wording ('Key (col)=(value) already exists.') and its constraint-name field
+    are reproduced from PostgreSQL's standard error; this was not run against a live server.
+    The chaining is the one SQLAlchemy's asyncpg adapter does (``raise translated from error``);
+    ``chained=False`` leaves asyncpg's error object out, as if only the text had come through.
     """
     asyncpg = pytest.importorskip("asyncpg")
     dbapi = pytest.importorskip("sqlalchemy.dialects.postgresql.asyncpg").AsyncAdapt_asyncpg_dbapi
     fields = {
         "S": "ERROR",
         "C": "23505",
-        "M": f'duplicate key value violates unique constraint "{index}"',
+        "M": message or f'duplicate key value violates unique constraint "{index}"',
         "D": f"Key ({column})=({value}) already exists.",
+        "s": "public",
+        "t": "users",
+        "n": index,
     }
     server_error = asyncpg.exceptions.PostgresError.new(fields)
     wrapped = dbapi(asyncpg).IntegrityError(f"{type(server_error)}: {server_error}")
+    if chained:
+        wrapped.__cause__ = server_error
     return IntegrityError("INSERT INTO users ...", {}, wrapped)
 
 
-# invariant [COUNTEREXAMPLE; unverified on PostgreSQL]: a unique violation is reported against
-# the field that collided. The PostgreSQL error text is reconstructed (see
-# _postgres_unique_violation), not produced by a server; and the path is only reachable
-# through the race backstop, on PostgreSQL.
-@counterexample(
-    "unverified on PostgreSQL: an email holding 'username' is reported as a username conflict"
-)
+# invariant [TESTED; unverified on PostgreSQL; one email that contains the word "username"]: a
+# unique violation is reported against the field that collided. The PostgreSQL error text is
+# reconstructed (see _postgres_unique_violation), not produced by a server; and the path is
+# only reachable through the race backstop, on PostgreSQL.
 async def test_a_unique_violation_names_the_field_that_collided() -> None:
     email = "my.username@example.com"
     error = _postgres_unique_violation("ix_users_email", "email", email)
-    # A stand-in for the session: the repository only calls add() and flush() on it.
+    # A stand-in for the session: create() only calls add() and flush() on it, update() execute().
     repo = SQLAlchemyUserRepository(cast(AsyncSession, _FailingSession(error)))
     with pytest.raises(BusinessException) as conflict:
         await repo.create(_user("alice", email=email))
     assert conflict.value.field == "email"
+
+
+def _driver_unique_violation(text: str) -> IntegrityError:
+    """A unique violation as a driver that only gives text reports it (SQLite, MySQL)."""
+    return IntegrityError("INSERT INTO users ...", {}, Exception(text))
+
+
+# What each supported database says for a collision on each of the two unique indexes of
+# `users`. PostgreSQL: reconstructed as above, also with the server's messages in another
+# language and with the text alone. SQLite: the text aiosqlite gives (the real thing is
+# exercised by test_racing_registrations_... in test_property_auth_api_bugs.py).
+# MySQL: reconstructed from its standard message 1062, not run against a server.
+UNIQUE_VIOLATIONS = {
+    "postgresql": lambda index, column, value: _postgres_unique_violation(index, column, value),
+    "postgresql, messages not in English": lambda index, column, value: (
+        _postgres_unique_violation(index, column, value, message=f'重复键违反唯一约束"{index}"')
+    ),
+    "postgresql, text only": lambda index, column, value: (
+        _postgres_unique_violation(index, column, value, chained=False)
+    ),
+    "sqlite": lambda index, column, value: _driver_unique_violation(
+        f"(sqlite3.IntegrityError) UNIQUE constraint failed: users.{column}"
+    ),
+    "mysql": lambda index, column, value: _driver_unique_violation(
+        f"(1062, \"Duplicate entry '{value}' for key 'users.{index}'\")"
+    ),
+    "mysql before 8.0.19": lambda index, column, value: _driver_unique_violation(
+        f"(1062, \"Duplicate entry '{value}' for key '{index}'\")"
+    ),
+}
+# Values chosen to mislead a reader of the message: each names the other column or its index
+MISLEADING_USERNAMES = ["alice", "email", "ix_users_email", "key.users.email"]
+MISLEADING_EMAILS = [
+    "alice@example.com",
+    "my.username@example.com",
+    "ix_users_username@example.com",
+    "for.key.'users.ix_users_username'@example.com",
+]
+
+
+# invariant [TESTED; unverified on PostgreSQL and MySQL; exhaustive over 6 hand-written driver
+# wordings x 2 indexes x 4 misleading values each x create and update]: the conflict names the
+# column whose index was violated, whatever the colliding value looks like
+async def test_a_unique_violation_names_its_column_for_every_driver_wording() -> None:
+    wrong = []
+    for (driver, build), username, email in itertools.product(
+        UNIQUE_VIOLATIONS.items(), MISLEADING_USERNAMES, MISLEADING_EMAILS
+    ):
+        for column, index, value in (
+            ("username", "ix_users_username", username),
+            ("email", "ix_users_email", email),
+        ):
+            error = build(index, column, value)
+            repo = SQLAlchemyUserRepository(cast(AsyncSession, _FailingSession(error)))
+            user = _user(username, id=1, email=email)
+            for write in (repo.create, repo.update):
+                with pytest.raises(BusinessException) as conflict:
+                    await write(user)
+                if conflict.value.field != column:
+                    wrong.append((driver, write.__name__, column, value, conflict.value.field))
+    assert wrong == []
 
 
 # ---------------------------------------------------------------------------
@@ -1295,21 +1755,9 @@ async def _lark_exchange(token_reply: tuple[int, bytes], user_info_reply: tuple[
         await exchanger.aclose()
 
 
-def _access_token_is_ascii(token_reply: tuple[int, bytes]) -> bool:
-    """Whether the access token a token reply carries, if it carries one, is plain ASCII."""
-    try:
-        token = json.loads(token_reply[1]).get("access_token")
-    except (ValueError, AttributeError):
-        return True
-    return str(token).isascii()
-
-
-# invariant [TESTED; token replies whose access token, if any, is ASCII]: whatever Feishu/Lark
-# answers (any status, any JSON, any bytes), the code exchange ends in an identity with a
-# non-empty subject or in InvalidTokenException (→ 401)
-@given(
-    token_reply=upstream_replies.filter(_access_token_is_ascii), user_info_reply=upstream_replies
-)
+# invariant [TESTED]: whatever Feishu/Lark answers (any status, any JSON, any bytes), the code
+# exchange ends in an identity with a non-empty subject or in InvalidTokenException (→ 401)
+@given(token_reply=upstream_replies, user_info_reply=upstream_replies)
 @settings(max_examples=60)
 async def test_the_lark_exchange_is_total_over_upstream_replies(
     token_reply: tuple[int, bytes], user_info_reply: tuple[int, bytes]
@@ -1323,17 +1771,15 @@ async def test_the_lark_exchange_is_total_over_upstream_replies(
     assert identity.email is None or isinstance(identity.email, str)
 
 
-# invariant [COUNTEREXAMPLE; latent: needs Feishu/Lark to hand out an access token that is not
-# ASCII; found by the explore profile]: the same law for the token replies left out above
-@counterexample(
-    "an access_token holding a non-ASCII character makes httpx fail while it builds the "
-    "Authorization header (UnicodeEncodeError, a 500) instead of ending as InvalidTokenException"
-)
+# invariant [TESTED; one reply, the one the explore profile found]: the same law, pinned for an
+# access token that is not ASCII (it cannot be put in an Authorization header: httpx raised
+# UnicodeEncodeError, a 500); and the user_info call is not attempted with such a token
 async def test_the_lark_exchange_is_total_over_a_non_ascii_access_token() -> None:
     outcome = await _lark_exchange((200, b'{"access_token": "\\u0080"}'), (200, b""))
     known = isinstance(outcome, (InvalidTokenException, UnicodeEncodeError))
     premise(known, f"the exchange ends in InvalidTokenException or UnicodeEncodeError: {outcome!r}")
     assert isinstance(outcome, InvalidTokenException)
+    assert "access_token" in (outcome.details or {})["reason"]
 
 
 class _UnreachableVerifier:
@@ -1345,9 +1791,8 @@ ORDINARY_REFUSALS = [b'{"error": "invalid_grant"}', b"<html>"]
 NON_OBJECT_REFUSALS = [b"[]", b"null"]
 
 
-# invariant [COUNTEREXAMPLE; latent, needs Google (or a middlebox) to answer an error with a JSON
-# body that is not an object]: the same totality for Google
-@counterexample("a non-200 reply whose JSON body is not an object raises AttributeError (→ 500)")
+# invariant [TESTED; exhaustive over a hand-listed list of 4 refusals, 2 of them JSON that is
+# not an object]: the same totality for Google
 async def test_the_google_exchange_is_total_over_upstream_replies() -> None:
     outcomes = {}
     for body in [*ORDINARY_REFUSALS, *NON_OBJECT_REFUSALS]:
@@ -1366,8 +1811,31 @@ async def test_the_google_exchange_is_total_over_upstream_replies() -> None:
     refused_properly = [body for body in outcomes if outcomes[body] == "InvalidTokenException"]
     premise(refused_properly[:2] == ORDINARY_REFUSALS, "an ordinary refusal is a domain error")
     crashing = [body for body in NON_OBJECT_REFUSALS if body not in refused_properly]
-    all_or_none(crashing, NON_OBJECT_REFUSALS)
     assert crashing == []
+
+
+# invariant [TESTED]: whatever Google's token endpoint answers (any status, any JSON, any
+# bytes), the code exchange ends in InvalidTokenException (→ 401): none of these replies
+# carries an id_token that verifies
+@given(reply=upstream_replies)
+@settings(max_examples=60)
+async def test_the_google_exchange_never_crashes_on_an_upstream_reply(
+    reply: tuple[int, bytes],
+) -> None:
+    class _RefusingVerifier:
+        def verify(self, credential: str) -> GoogleIdentity:
+            raise InvalidTokenException("not a Google id_token")
+
+    exchanger = GoogleAuthCodeExchanger(
+        client_id="id", client_secret="cs", redirect_uri="r", verifier=_RefusingVerifier()
+    )
+    answer = httpx.MockTransport(lambda request: httpx.Response(reply[0], content=reply[1]))
+    exchanger._http = LazyAsyncClient(timeout=1.0, transport=answer)
+    try:
+        with pytest.raises(InvalidTokenException):
+            await exchanger.exchange("authorization-code")
+    finally:
+        await exchanger.aclose()
 
 
 # ---------------------------------------------------------------------------
@@ -1474,11 +1942,13 @@ async def test_http_metrics_count_each_request_once_under_a_bounded_label(paths:
     assert {path for _method, path, _status in totals} <= METERED_PATHS
 
 
-# invariant [COUNTEREXAMPLE; latent, only with METRICS__ENABLED (off by default)]: a request is
-# counted under the route that served it
-@counterexample("a request that raises is counted under path '/_unknown', not its route")
+# invariant [TESTED; one crashing request; only with METRICS__ENABLED (off by default)]: a
+# request is counted under the route that served it, a request that raises included, and its
+# duration is recorded under the same labels
 async def test_a_crashing_request_is_counted_under_its_route() -> None:
     measured = await _measure(["/items/-1"])
     counted = dict(measured.HTTP_REQUESTS_TOTAL.values)
     premise(list(counted.values()) == [1], "the crashing request is counted exactly once")
     assert counted == {("GET", "/items/{item_id}", "500"): 1}
+    assert dict(measured.HTTP_REQUEST_DURATION.values) == counted
+    assert set(measured.HTTP_REQUESTS_IN_FLIGHT.values.values()) == {0}

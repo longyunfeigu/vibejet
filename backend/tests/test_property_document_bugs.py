@@ -192,7 +192,9 @@ async def test_queued_tasks_parse_only_a_pending_document_and_only_once(sqlite_e
 
 _WORKER: ContextVar[int] = ContextVar("document_worker")
 _UPLOADS = itertools.count()  # file_assets.key is unique
-_PARSE_LIMIT = 8  # DOCUMENT__MAX_PARSE_BYTES while the workers below run
+# DOCUMENT__MAX_PARSE_BYTES while the workers below run. The limit also bounds the Markdown a
+# worker returns, so it leaves room for "result of worker N" (18 bytes).
+_PARSE_LIMIT = 32
 _WORKER_ENDINGS = {
     # how a worker's attempt ends: (status, error code) of the row when that result is stored.
     # One ending per place process_document writes a result from.
@@ -400,12 +402,15 @@ class _CountingStorage:
 # into memory. Law: a file whose recorded size exceeds the limit is refused without a download;
 # a file that only turns out too large after download is refused without parsing; a limit of 0
 # disables the check and a recorded size of 0 means "unknown".
+# (The limit bounds the parsed Markdown too, see test_property_document_invariants.py; the one
+# byte parsed here fits every limit drawn, so only the size of the file decides.)
 @settings(max_examples=30, suppress_health_check=_FIXTURE_OK)
 @given(limit=st.integers(0, 8), recorded=st.integers(0, 12), actual=st.integers(0, 12))
 async def test_a_file_known_to_be_too_large_is_refused_without_downloading_it(
     sqlite_engine, limit: int, recorded: int, actual: int
 ) -> None:
-    parser, storage = _parser(), _CountingStorage(b"x" * actual)
+    parser = _parser(ParsedDocument(markdown="#"))
+    storage = _CountingStorage(b"x" * actual)
     async with _database(sqlite_engine) as sessions:
         asset = await _seed_asset(sessions, size=recorded)
         document = await _seed(sessions, file_asset_id=asset.id)

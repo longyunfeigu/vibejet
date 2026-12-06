@@ -47,6 +47,31 @@ def _connection_errors_as_unavailable() -> Iterator[None]:
         raise CacheUnavailableError(str(exc)) from exc
 
 
+async def _close_pubsub(
+    pubsub: Any, unsubscribe: Callable[..., Awaitable[Any]], names: list[str]
+) -> None:
+    """退订并归还连接。
+
+    连接已经断了就没有什么可退订的：清理阶段的连接错误不上抛，否则它会盖掉正在上抛的
+    ``CacheUnavailableError``。其余错误照常上抛。
+    """
+    try:
+        with suppress(RedisConnectionError, RedisTimeoutError):
+            await unsubscribe(*names)
+    finally:
+        with suppress(RedisConnectionError, RedisTimeoutError):
+            await pubsub.close()
+
+
+def _glob_escape(text: str) -> str:
+    """让 text 在 Redis 的 glob 模式里按字面匹配。
+
+    Redis 的 glob 语法（KEYS 命令文档）里有特殊含义的是 ``* ? [ ]`` 和转义用的反斜杠本身，
+    前面加反斜杠就按字面匹配。
+    """
+    return "".join(f"\\{char}" if char in "*?[]\\" else char for char in text)
+
+
 # ============= 枚举和数据类 =============
 
 
@@ -187,10 +212,28 @@ class RedisClient(CacheInterface):
             return key
         return f"{self._namespace}:{key}"
 
+    def _format_pattern(self, pattern: str) -> str:
+        """给 glob 模式（SCAN MATCH / PSUBSCRIBE）加命名空间前缀。
+
+        命名空间按字面匹配：其中的通配符要转义，否则 "tenant[1]" 会匹配到 "tenant1" 的键。
+        命名空间只是键前缀："app" 看得到 "app:sessions" 的键，这是 Redis 的前缀惯例，不在此列。
+        """
+        if not self._namespace:
+            return pattern
+        return f"{_glob_escape(self._namespace)}:{pattern}"
+
     def _default_serializer(self, value: Any) -> str:
-        """默认序列化方法"""
-        if isinstance(value, (str, int, float)):
-            return str(value)
+        """默认序列化方法：写进去什么，默认反序列化就读回什么"""
+        if isinstance(value, str):
+            # 默认反序列化会把能当 JSON 解析的字符串读成别的类型（"123" -> 123、"null" -> None），
+            # 这类字符串包一层 JSON 引号；其余字符串原样存
+            try:
+                json.loads(value)
+            except ValueError:
+                return value
+            except RecursionError:
+                pass  # 嵌套过深：读的时候同样会去解析它，也要包引号
+            return json.dumps(value, ensure_ascii=False)
         try:
             return json.dumps(value, default=str, ensure_ascii=False)
         except (TypeError, ValueError) as e:
@@ -257,7 +300,12 @@ class RedisClient(CacheInterface):
         """设置字符串值，支持多种选项"""
         formatted_key = self._format_key(key)
         payload = self._serializer(value)
-        expire = ttl if ttl is not None else settings.redis.default_ttl
+        if keepttl and ttl is None:
+            # SET 的过期选项（EX / PX / EXAT / PXAT / KEEPTTL）只能给一个，同时给会被服务端
+            # 按语法错误拒绝：要保留原 TTL 就不能再补默认 TTL
+            expire = None
+        else:
+            expire = ttl if ttl is not None else settings.redis.default_ttl
 
         result = await self._execute_with_metrics(
             self._client.set,
@@ -595,10 +643,7 @@ class RedisClient(CacheInterface):
 
     async def keys(self, pattern: str = "*") -> list[str]:
         """查找匹配的键（使用 SCAN 迭代，避免 KEYS 阻塞）"""
-        if self._namespace:
-            formatted_pattern = self._format_key(pattern if pattern != "*" else "*")
-        else:
-            formatted_pattern = pattern
+        formatted_pattern = self._format_pattern(pattern)
 
         collected: list[str] = []
         with _connection_errors_as_unavailable():
@@ -615,7 +660,7 @@ class RedisClient(CacheInterface):
 
     async def clear_namespace(self) -> int:
         """清理当前命名空间下的所有键"""
-        pattern = f"{self._namespace}:*" if self._namespace else "*"
+        pattern = self._format_pattern("*")
         deleted_count = 0
 
         # 使用pipeline批量删除
@@ -830,8 +875,7 @@ class RedisClient(CacheInterface):
                         }
                         yield processed_message
         finally:
-            await pubsub.unsubscribe(*formatted_channels)
-            await pubsub.close()
+            await _close_pubsub(pubsub, pubsub.unsubscribe, formatted_channels)
 
     async def psubscribe(self, pattern: str) -> AsyncGenerator[dict[str, Any], None]:
         """
@@ -844,7 +888,7 @@ class RedisClient(CacheInterface):
             接收到的消息字典
         """
         # 为 pattern 增加命名空间前缀
-        formatted_pattern = self._format_key(pattern)
+        formatted_pattern = self._format_pattern(pattern)
         pubsub = self._client.pubsub()
 
         try:
@@ -870,10 +914,7 @@ class RedisClient(CacheInterface):
                         }
                         yield processed_message
         finally:
-            try:
-                await pubsub.punsubscribe(formatted_pattern)
-            finally:
-                await pubsub.close()
+            await _close_pubsub(pubsub, pubsub.punsubscribe, [formatted_pattern])
 
     async def health_check(self) -> bool:
         """健康探针：失败返回 False（探针的职责就是报告状态，不抛错）"""
@@ -1139,7 +1180,13 @@ async def create_redis_client(namespace: str, **kwargs) -> RedisClient:
         **kwargs,
     )
 
-    with _connection_errors_as_unavailable():
-        await client.ping()
+    try:
+        with _connection_errors_as_unavailable():
+            await client.ping()
+    except Exception:
+        # ping 失败时关掉这次建的连接池（同 init_redis_client），否则调用方每重试一次泄漏一个池
+        with suppress(Exception):
+            await client.aclose()  # type: ignore[attr-defined]  # types-redis 4.x 缺 aclose
+        raise
 
     return RedisClient(client=client, namespace=namespace, enable_metrics=True, enable_logging=True)

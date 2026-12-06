@@ -5,6 +5,7 @@ Request ID 中间件（纯 ASGI 实现）
 注意：不使用 BaseHTTPMiddleware。详见 api/middleware/__init__.py。
 """
 
+import re
 import uuid
 from contextvars import ContextVar
 from typing import Optional
@@ -14,6 +15,11 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from core.config import settings
 from core.observability.tracing import get_current_trace_id, set_request_span_attributes
+
+# 接受的客户端 request id：1–128 个可见 ASCII 字符。
+# 128 没有标准出处（X-Request-ID 本身不是标准头），是个判断：比常见格式都宽（UUID 36、
+# ULID 26、W3C traceparent 55），又不至于让一个头把每行日志撑大。
+_CLIENT_REQUEST_ID = re.compile(r"[\x21-\x7e]{1,128}")
 
 # 定义context变量，用于在请求生命周期内共享request_id
 request_id_var: ContextVar[Optional[str]] = ContextVar("request_id", default=None)
@@ -42,7 +48,11 @@ class RequestIDMiddleware:
             await self.app(scope, receive, send)
             return
 
-        request_id = self._get_header(scope, self.HEADER_NAME) or str(uuid.uuid4())
+        request_id = self._get_header(scope, self.HEADER_NAME)
+        # 客户端给的 id 会进每一行日志、回到响应头：太长或带空白/控制字符/非 ASCII 的不用，换成
+        # 自己生成的（不因为一个追踪头让请求失败）
+        if not _CLIENT_REQUEST_ID.fullmatch(request_id):
+            request_id = str(uuid.uuid4())
         client_ip = self._get_client_ip(scope)
         method = scope.get("method", "")
         path = scope.get("path", "")

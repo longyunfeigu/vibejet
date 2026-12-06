@@ -58,6 +58,9 @@ class PrometheusMiddleware:
         finally:
             duration = time.perf_counter() - start_time
             status_label = str(status_code)
-            metrics.HTTP_REQUEST_DURATION.labels(method, normalized, status_label).observe(duration)
-            metrics.HTTP_REQUESTS_TOTAL.labels(method, normalized, status_label).inc()
+            # 路由匹配后 scope 里才有 route。抛异常的请求没有响应头经过 send_wrapper，上面那次
+            # 刷新没机会跑，这里再读一次，否则崩掉的请求全记在 "/_unknown" 下
+            served = self._normalize_path(path, scope)
+            metrics.HTTP_REQUEST_DURATION.labels(method, served, status_label).observe(duration)
+            metrics.HTTP_REQUESTS_TOTAL.labels(method, served, status_label).inc()
             metrics.HTTP_REQUESTS_IN_FLIGHT.labels(method, normalized).dec()

@@ -16,7 +16,7 @@ from domain.common.exceptions import (
     UserInactiveException,
 )
 from domain.user.entity import User
-from domain.user.oauth_account import OAuthAccount
+from domain.user.oauth_account import OAuthAccount, placeholder_email
 from domain.user.repository import UserRepository
 from domain.user.service import UserDomainService
 
@@ -173,22 +173,34 @@ class AuthApplicationService:
 
         Find/link/create policy:
         - existing oauth link (provider + sub) → that user;
-        - else if email is verified and matches an existing user → link to it;
+        - else if email is verified and matches an existing user → link to it, and
+          drop that account's password if it has one;
         - else create a new (password-less) user and link.
         Unverified emails never auto-link. 未验证邮箱也**不得写入 users.email**：
         否则后续同邮箱的 verified 登录会匹配到这条记录（预注册接管链），撞唯一
         约束还会泄露邮箱注册状态。无邮箱/未验证一律合成占位邮箱
-        ``{sub}@{provider}.local``（满足非空+唯一，合成域不与真实邮箱冲突）。
+        ``{sub}@{provider}.local``（满足非空+唯一；注册接口拒收这个命名空间的邮箱，
+        所以不会被人抢先占掉）。
         """
+        password_cleared = False
         async with self._uow_factory() as uow:
             user = await uow.user_repository.get_by_oauth(provider, identity.sub)
             if user is None:
                 if identity.email_verified and identity.email:
                     user = await uow.user_repository.get_by_email(identity.email)
+                    if user is not None and user.hashed_password:
+                        # 注册不验证邮箱归属：这个账号可能是别人拿这个邮箱抢先注册的，密码在
+                        # 他手里。邮箱的主人第一次用联合登录认领账号时把密码作废，否则对方
+                        # 照样能用密码登进来。代价：自己注册的用户从此也只能用联合登录。
+                        # 链接之前签发的令牌还作废不了（没有可比对的列），见
+                        # docs/project/data/auth.md「链接策略」
+                        user.clear_password_hash()
+                        await uow.user_repository.update(user)
+                        password_cleared = True
                 if user is None:
                     domain_service = UserDomainService(uow.user_repository)
                     trusted_email = identity.email if identity.email_verified else None
-                    email = trusted_email or f"{identity.sub}@{provider}.local"
+                    email = trusted_email or placeholder_email(provider, identity.sub)
                     username = await domain_service.derive_unique_username(email)
                     now = utcnow()
                     user = await uow.user_repository.create(
@@ -213,6 +225,8 @@ class AuthApplicationService:
                     )
                 )
 
+        if password_cleared:  # 事务提交之后才记：回滚了就等于没作废
+            logger.info("password_cleared_on_oauth_link", user_id=user.id, provider=provider)
         if not user.can_authenticate():
             raise UserInactiveException()
 

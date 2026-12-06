@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 from sqlalchemy import select
@@ -18,6 +19,33 @@ from domain.user.oauth_account import OAuthAccount
 from domain.user.repository import UserRepository
 from infrastructure.models.user import OAuthAccountModel, UserModel
 from infrastructure.repositories.base_repository import execute_targeted_update
+
+# 驱动的唯一冲突报错里，约束（或列）的名字写在哪
+_VIOLATED_UNIQUE = (
+    # PostgreSQL: duplicate key value violates unique constraint "ix_users_email"
+    re.compile(r'unique constraint "([^"]+)"'),
+    # SQLite: UNIQUE constraint failed: users.username
+    re.compile(r"UNIQUE constraint failed: (\S+)"),
+    # MySQL: Duplicate entry '…' for key 'users.ix_users_username'（值写在前面，所以取最后一段）
+    re.compile(r"for key '([^']+)'[^']*$"),
+)
+
+
+def _is_username_conflict(exc: IntegrityError) -> bool:
+    """撞的是不是 username 的唯一索引。
+
+    只认数据库自己报的约束名/列名，不在整段报错里找 "username" 这个词：PostgreSQL 的 DETAIL
+    带着冲突的值（``Key (email)=(my.username@example.com) already exists.``），邮箱里有这个词
+    就会被误报成用户名冲突。
+    """
+    # asyncpg 把约束名放在原始异常的字段里（SQLAlchemy 包装后挂在 __cause__ 上），不受服务端
+    # 报错语言影响；其他驱动只有文本
+    violated = getattr(getattr(exc.orig, "__cause__", None), "constraint_name", None)
+    if not violated:
+        detail = str(exc.orig or exc)
+        found = next(filter(None, (p.search(detail) for p in _VIOLATED_UNIQUE)), None)
+        violated = found.group(1) if found else ""
+    return violated.rsplit(".", 1)[-1] in ("ix_users_username", "username")
 
 
 class SQLAlchemyUserRepository(UserRepository):
@@ -60,8 +88,7 @@ class SQLAlchemyUserRepository(UserRepository):
         except IntegrityError as exc:
             # 应用层的唯一性预检在并发下存在 check-then-act 窗口；
             # 唯一索引兜底后在这里映射回域异常（409），而不是裸 500
-            detail = str(exc.orig or exc)
-            if "ix_users_username" in detail or "username" in detail:
+            if _is_username_conflict(exc):
                 raise UsernameAlreadyExistsException(user.username) from exc
             raise UserAlreadyExistsException(user.email) from exc
         await self.session.refresh(model)
@@ -87,8 +114,7 @@ class SQLAlchemyUserRepository(UserRepository):
                 not_found=lambda: UserNotFoundException(str(user.id)),
             )
         except IntegrityError as exc:
-            detail = str(exc.orig or exc)
-            if "ix_users_username" in detail or "username" in detail:
+            if _is_username_conflict(exc):
                 raise UsernameAlreadyExistsException(user.username) from exc
             raise UserAlreadyExistsException(user.email) from exc
         return user

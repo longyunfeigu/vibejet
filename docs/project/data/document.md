@@ -36,5 +36,10 @@ ORM：`backend/infrastructure/models/document.py`。
   `/content` 端点）；仓储 list 返回的实体 `content_md=None`，不得用于回写
 - `try_mark_parsing` 用 `UPDATE ... RETURNING`（认领+读回一次往返）：要求
   PostgreSQL 或 SQLite ≥ 3.35（2021-03 发布；Python 3.11 自带 sqlite 已满足）
+- 改状态的写入都是一条带条件的 UPDATE，由数据库在并发请求之间二选一，不加表结构：认领
+  （`status='pending'`）、落盘（`status='parsing'` 且 `updated_at` 等于认领时刻）、重解析
+  （`status`、`updated_at` 都等于请求读到的值，对不上就重读重判）。`updated_at` 兼作行的版本号，
+  每次写入必须更新它
+- `parser` / `extra_metadata` 属于最近一轮解析：重解析时清空，不跨轮保留
 - 不对 `file_asset_id`/`owner_id` 建 FK：沿用 file_assets 的既有约定（示例项目不强制外键）
 - 解析产物是派生数据：源文件在即可通过 reparse 重建，无需备份策略

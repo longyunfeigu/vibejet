@@ -33,6 +33,18 @@ class DocumentRepository(ABC):
         ...
 
     @abstractmethod
+    async def update_if_unchanged(
+        self, document: Document, *, seen_status: str, seen_updated_at
+    ) -> bool:
+        """条件回写：仅当行还是读出时的样子（status、updated_at 都没变，且未软删）才整行更新。
+
+        给"先读、按读到的状态做判断、再写"的调用方用（reparse 重置）：读和写之间行被别人
+        改了（被 worker 认领、被另一次重置、解析结果落盘），这次判断就作废了，不能把旧快照
+        盖回去。返回 False 表示快照已过期，调用方应重读后重新判断。
+        """
+        ...
+
+    @abstractmethod
     async def update_if_claimed(self, document: Document, *, claimed_at) -> bool:
         """条件落盘：仅当行仍处于本次认领（status=parsing 且 updated_at=claimed_at）时整行更新。
 

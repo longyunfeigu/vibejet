@@ -39,6 +39,15 @@ class FileAssetRepository(ABC):
         ...
 
     @abstractmethod
+    async def update_if_pending(self, asset: FileAsset) -> bool:
+        """条件整行写：仅当库里的行仍是 ``pending`` 时写入，返回是否写入。
+
+        用于"按读到的 pending 做决定、写入会终结这次上传"的路径（确认期拒收不合规直传）：
+        读后已被并发确认（active）或删除的行不动，调用方据返回值决定要不要做后续清理。
+        """
+        ...
+
+    @abstractmethod
     async def get_by_id(
         self, asset_id: int, *, include_deleted: bool = False
     ) -> Optional[FileAsset]: ...
